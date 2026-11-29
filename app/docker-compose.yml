@@ -1,0 +1,18 @@
+# docker-compose.yml —— 一条命令拉起整个应用
+# 用法：在本目录执行  docker compose up -d --build
+#       然后浏览器打开 http://127.0.0.1:8000
+# 停止：docker compose down
+
+services:
+  app:
+    build: .
+    container_name: banxiaozhu
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env            # 读入 DEEPSEEK_API_KEY
+    environment:
+      - BXZ_DB_DIR=/app/data
+    volumes:
+      - ./data:/app/data   # 数据库落在宿主机 app/data/banxiaozhu.db，删容器不丢数据
+    restart: unless-stopped

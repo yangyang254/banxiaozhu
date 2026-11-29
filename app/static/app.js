@@ -1,0 +1,505 @@
+/**
+ * app.js —— 前端全部逻辑（原生 JS，没有框架、没有构建步骤）
+ *
+ * 只有 4 个页面，每个页面对应几个函数，读起来顺序就是：
+ *   api()      统一发请求
+ *   登录       谁在用
+ *   解析       贴通知 → 显示卡片
+ *   待办       列表 + 打勾 + 编辑/删除
+ *   问答       提问 → 答案
+ *   班委       录知识库（新增 / 编辑 / 删除）
+ *   提醒       每 30 秒问一次后端：有没有新提醒
+ */
+
+// ==================== 0. 小工具 ====================
+
+const $ = (id) => document.getElementById(id);
+
+/** 统一发请求：自动带 JSON 头、自动把后端的错误信息抛出来 */
+async function api(path, options = {}) {
+  const res = await fetch(path, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+  if (!res.ok) {
+    throw new Error((data && data.detail) || `请求失败（${res.status}）`);
+  }
+  return data;
+}
+
+/** 把 < > & 转义，防止用户输入把页面结构搞乱（XSS） */
+function esc(s) {
+  return String(s == null ? '' : s)
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+/** 现在时间，用于判断“是不是快到期了” */
+function fmtDue(iso) {
+  if (!iso) return '无截止时间';
+  const d = new Date(iso);
+  if (isNaN(d)) return iso;
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${d.getMonth() + 1}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+function isSoon(iso) {
+  if (!iso) return false;
+  const d = new Date(iso);
+  if (isNaN(d)) return false;
+  const hours = (d - new Date()) / 36e5;
+  return hours >= 0 && hours <= 24;
+}
+
+// 记住谁在用（刷新页面不用重新输入）
+const store = {
+  get user() {
+    try { return JSON.parse(localStorage.getItem('bxz_user') || 'null'); } catch { return null; }
+  },
+  set user(v) {
+    if (v) localStorage.setItem('bxz_user', JSON.stringify(v));
+    else localStorage.removeItem('bxz_user');
+  },
+};
+
+let currentUser = store.get_user === undefined ? store.user : store.user;
+let lastResult = null; // 最近一次解析结果，供“去待办”等按钮用
+
+// ==================== 1. 登录 ====================
+
+async function doLogin() {
+  const name = $('nameInput').value.trim();
+  const role = $('roleSelect').value;
+  if (!name) { $('nameInput').focus(); return; }
+  try {
+    const user = await api('/api/login', {
+      method: 'POST',
+      body: JSON.stringify({ name, role }),
+    });
+    currentUser = user;
+    store.user = user;
+    renderWho();
+    await loadTodos();
+    await pollReminders();
+  } catch (e) {
+    alert('进入失败：' + e.message);
+  }
+}
+
+function renderWho() {
+  if (!currentUser) {
+    $('whoami').textContent = '';
+    return;
+  }
+  $('whoami').textContent = `${currentUser.name}（${currentUser.role === 'committee' ? '班委' : '同学'}）`;
+  $('nameInput').value = currentUser.name;
+  $('roleSelect').value = currentUser.role;
+}
+
+function requireUser() {
+  if (!currentUser) {
+    alert('先在右上角输入名字，点「进入」');
+    return false;
+  }
+  return true;
+}
+
+// ==================== 2. 通知解析 ====================
+
+const SAMPLE = `@全体成员 【紧急】奖学金材料收集
+请国家励志奖学金申请同学，于11月8日18:00前，把以下材料交到实验楼A302办公室李明老师处：
+1. 成绩单（教务系统打印）
+2. 家庭经济困难证明
+3. 个人申请书（800字以内）
+逾期不再受理，谢谢配合！`;
+
+async function doParse() {
+  if (!requireUser()) return;
+  const text = $('rawText').value.trim();
+  if (text.length < 4) {
+    $('parseState').textContent = '通知太短了，至少贴一句话';
+    $('parseState').className = 'state err';
+    return;
+  }
+  const btn = $('parseBtn');
+  btn.disabled = true;
+  $('parseState').textContent = '模型正在解析……';
+  $('parseState').className = 'state';
+  try {
+    const data = await api('/api/parse', {
+      method: 'POST',
+      body: JSON.stringify({ text, user_id: currentUser.id }),
+    });
+    lastResult = data;
+    renderResult(data, text);
+    $('parseState').textContent = '解析完成，需要的话点右边“加入我的待办”';
+    $('parseState').className = 'state';
+  } catch (e) {
+    $('parseState').textContent = '解析失败：' + e.message;
+    $('parseState').className = 'state err';
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function renderResult(data, rawText) {
+  $('resultEmpty').classList.add('hidden');
+  $('resultBox').classList.remove('hidden');
+
+  const pct = Math.round((data.overall_confidence || 0) * 100);
+  $('overallConf').textContent = pct + '%';
+  $('needConfirmTag').classList.toggle('hidden', !data.need_confirm);
+  $('modelInfo').textContent = `解析模型：${data.model}　｜　置信度低于 75% 的字段会自动标黄，建议人工核对`;
+
+  // 每次新解析，把“加入待办”按钮恢复成可点、状态清空
+  $('addTaskBtn').disabled = false;
+  $('addTaskState').textContent = '';
+  $('addTaskState').className = 'state';
+
+  // 字段表：一行一个字段，标出置信度、原文出处
+  const tbody = $('fieldRows');
+  tbody.innerHTML = '';
+  data.fields.forEach((f) => {
+    const tr = document.createElement('tr');
+    if (f.need_confirm) tr.className = 'low';
+    const tagCls = f.need_confirm ? 'tag warn' : 'tag ok';
+    const tagTxt = f.value == null ? '未抽取' : (f.confidence >= 0.75 ? '可信' : '待确认');
+    tr.innerHTML = `
+      <td class="field-name">${esc(f.label)}</td>
+      <td>${f.value == null ? '<span style="color:#97a1b2">原文里没有</span>' : esc(f.value)}
+        <span class="${tagCls}">${tagTxt} ${Math.round((f.confidence || 0) * 100)}%</span></td>
+      <td class="ev">${f.evidence ? '「' + esc(f.evidence) + '」' : '—'}</td>`;
+    // 点这一行，就在右侧原文里高亮对应片段
+    tr.onclick = () => highlight(rawText, f.evidence);
+    tbody.appendChild(tr);
+  });
+
+  renderRaw(rawText, data.fields.map((f) => f.evidence).filter(Boolean));
+}
+
+/** 把原文渲染到 <pre>，并把哪些“出处片段”用黄色标出来 */
+function renderRaw(rawText, evidences) {
+  let html = esc(rawText);
+  evidences.forEach((ev) => {
+    const safe = esc(ev);
+    if (safe && html.includes(safe)) {
+      html = html.replace(safe, `<mark data-ev="1">${safe}</mark>`);
+    }
+  });
+  $('rawEcho').innerHTML = html;
+}
+
+/** 只高亮某一段（点字段行时用） */
+function highlight(rawText, ev) {
+  renderRaw(rawText, []);
+  if (!ev) return;
+  const safe = esc(ev);
+  const html = esc(rawText).replace(safe, `<mark data-ev="1">${safe}</mark>`);
+  $('rawEcho').innerHTML = html;
+}
+
+// ==================== 3. 我的待办 ====================
+
+/** "2026-11-08T18:00" → <input type="datetime-local"> 认得的形状 */
+function toDateTimeInput(iso) {
+  if (!iso) return '';
+  return String(iso).slice(0, 16);
+}
+
+async function loadTodos() {
+  if (!currentUser) return;
+  const items = await api('/api/tasks?user_id=' + currentUser.id);
+  const list = $('todoList');
+  list.innerHTML = '';
+  const undone = items.filter((t) => t.status !== 'done');
+  $('todoBadge').textContent = undone.length;
+  $('todoBadge').classList.toggle('hidden', undone.length === 0);
+  $('todoEmpty').classList.toggle('hidden', items.length > 0);
+
+  items.forEach((t) => list.appendChild(todoNode(t)));
+}
+
+/** 一条待办 = 勾选框 + 标题/截止 + 编辑/删除 */
+function todoNode(t) {
+  const li = document.createElement('li');
+  li.className = 'todo-item' + (t.status === 'done' ? ' done' : '');
+  const soon = isSoon(t.due_at) && t.status !== 'done';
+  li.innerHTML = `
+    <input type="checkbox" ${t.status === 'done' ? 'checked' : ''} />
+    <div class="t-main">
+      <div class="t-title">${esc(t.title)}</div>
+      <div class="t-due ${soon ? 'due-soon' : ''}">
+        ${soon ? '⏰ 快到期：' : '截止：'}${fmtDue(t.due_at)}
+      </div>
+    </div>
+    <div class="t-ops">
+      <button class="mini" data-act="edit">编辑</button>
+      <button class="mini danger" data-act="del">删除</button>
+    </div>`;
+  li.querySelector('input').onchange = async (e) => {
+    if (e.target.checked) {
+      await api(`/api/tasks/${t.id}/done`, { method: 'POST' });
+      await loadTodos();
+    }
+  };
+  li.querySelector('[data-act="edit"]').onclick = () => editTodo(li, t);
+  li.querySelector('[data-act="del"]').onclick = () => deleteTodo(t);
+  return li;
+}
+
+/** 把一条待办就地变成编辑表单 */
+function editTodo(li, t) {
+  li.classList.add('editing');
+  li.innerHTML = `
+    <div class="edit-form">
+      <input class="e-title" type="text" value="${esc(t.title)}" placeholder="待办标题" />
+      <input class="e-due" type="datetime-local" value="${toDateTimeInput(t.due_at)}" />
+      <div class="row">
+        <button class="btn primary sm" data-act="save">保存</button>
+        <button class="btn ghost sm" data-act="cancel">取消</button>
+        <button class="btn ghost sm" data-act="clear">清空时间</button>
+      </div>
+      <p class="hint">时间留空 = 不提醒；改了时间，旧的提醒会作废、按新时间重算。</p>
+    </div>`;
+  const titleInput = li.querySelector('.e-title');
+  const dueInput = li.querySelector('.e-due');
+  titleInput.focus();
+  li.querySelector('[data-act="clear"]').onclick = () => { dueInput.value = ''; };
+  li.querySelector('[data-act="cancel"]').onclick = () => loadTodos();
+  li.querySelector('[data-act="save"]').onclick = async () => {
+    const title = titleInput.value.trim();
+    if (!title) { alert('待办标题不能为空'); return; }
+    try {
+      await api(`/api/tasks/${t.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ title, due_at: dueInput.value || null }),
+      });
+      await loadTodos();
+    } catch (e) {
+      alert('保存失败：' + e.message);
+    }
+  };
+}
+
+async function deleteTodo(t) {
+  if (!confirm(`确定删除「${t.title}」？\n删除后这条待办和它已生成的提醒都会消失。`)) return;
+  try {
+    await api(`/api/tasks/${t.id}`, { method: 'DELETE' });
+    await loadTodos();
+  } catch (e) {
+    alert('删除失败：' + e.message);
+  }
+}
+
+/** 解析结果里的“加入我的待办”：点了才建，不点就不打扰 */
+async function addTaskFromResult() {
+  if (!currentUser || !lastResult) return;
+  const btn = $('addTaskBtn');
+  const state = $('addTaskState');
+  btn.disabled = true;
+  state.textContent = '正在加入……';
+  state.className = 'state';
+  try {
+    const s = lastResult.suggest || {};
+    await api('/api/tasks', {
+      method: 'POST',
+      body: JSON.stringify({
+        user_id: currentUser.id,
+        notice_id: lastResult.notice_id,
+        title: s.title || '待办（来自通知）',
+        due_at: s.due_at || null,
+      }),
+    });
+    state.textContent = '✓ 已加入我的待办';
+    state.className = 'state ok';
+    await loadTodos();
+  } catch (e) {
+    state.textContent = '加入失败：' + e.message;
+    state.className = 'state err';
+    btn.disabled = false;
+  }
+}
+
+// ==================== 4. 班级问答 ====================
+
+async function doAsk() {
+  const q = $('askInput').value.trim();
+  if (!q) return;
+  const btn = $('askBtn');
+  btn.disabled = true;
+  $('answerBox').classList.remove('hidden');
+  $('answerBox').textContent = '正在查班级资料……';
+  try {
+    const data = await api('/api/ask', { method: 'POST', body: JSON.stringify({ question: q }) });
+    $('answerBox').textContent = data.answer;
+    $('sourceBox').innerHTML = data.sources && data.sources.length
+      ? '依据：' + data.sources.map((s) => `<b>${esc(s.question)}</b>`).join('、')
+      : '依据：班级资料里没有匹配条目';
+  } catch (e) {
+    $('answerBox').textContent = '出错了：' + e.message;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+// ==================== 5. 班委发布知识 ====================
+
+let kbCache = [];       // 当前资料列表（点编辑时按 id 找回原文）
+let editingKbId = null; // 正在编辑哪一条；null 表示新增
+
+async function loadKb() {
+  const items = await api('/api/kb');
+  kbCache = items;
+  $('kbCount').textContent = items.length;
+  $('kbList').innerHTML = items
+    .map(
+      (i) => `<li>
+        <div class="kb-body">
+          <div class="q">${esc(i.question)}</div>
+          <div class="a">${esc(i.answer)}</div>
+        </div>
+        <div class="t-ops">
+          <button class="mini" data-act="kb-edit" data-id="${i.id}">编辑</button>
+          <button class="mini danger" data-act="kb-del" data-id="${i.id}">删除</button>
+        </div>
+      </li>`
+    )
+    .join('');
+  $('kbList').querySelectorAll('[data-act="kb-edit"]').forEach((b) => {
+    b.onclick = () => startEditKb(Number(b.dataset.id));
+  });
+  $('kbList').querySelectorAll('[data-act="kb-del"]').forEach((b) => {
+    b.onclick = () => removeKb(Number(b.dataset.id));
+  });
+}
+
+/** 点「编辑」：把这条装回上面的表单，按钮变“保存修改” */
+function startEditKb(id) {
+  const item = kbCache.find((i) => i.id === id);
+  if (!item) return;
+  editingKbId = id;
+  $('kbQ').value = item.question;
+  $('kbA').value = item.answer;
+  $('kbAddBtn').textContent = '保存修改';
+  $('kbCancelBtn').classList.remove('hidden');
+  $('kbState').textContent = '正在编辑这一条，改完点“保存修改”';
+  $('kbState').className = 'state';
+  $('kbQ').scrollIntoView({ behavior: 'smooth', block: 'center' });
+  $('kbQ').focus();
+}
+
+function cancelEditKb() {
+  editingKbId = null;
+  $('kbQ').value = '';
+  $('kbA').value = '';
+  $('kbAddBtn').textContent = '保存到班级资料';
+  $('kbCancelBtn').classList.add('hidden');
+  $('kbState').textContent = '';
+  $('kbState').className = 'state';
+}
+
+async function addKb() {
+  const question = $('kbQ').value.trim();
+  const answer = $('kbA').value.trim();
+  if (!question || !answer) { alert('问题和答案都要填'); return; }
+  const editing = editingKbId;
+  try {
+    await api(editing ? `/api/kb/${editing}` : '/api/kb', {
+      method: editing ? 'PUT' : 'POST',
+      body: JSON.stringify({ question, answer }),
+    });
+  } catch (e) {
+    $('kbState').textContent = '保存失败：' + e.message;
+    $('kbState').className = 'state err';
+    return;
+  }
+  cancelEditKb();
+  await loadKb();
+  $('kbState').textContent = editing ? '✓ 已更新，问答马上用新内容' : '✓ 已保存，问答马上就能用到';
+  $('kbState').className = 'state ok';
+}
+
+async function removeKb(id) {
+  const item = kbCache.find((i) => i.id === id);
+  const name = item ? item.question : '第 ' + id + ' 条';
+  if (!confirm(`确定删除「${name}」？\n删除后这条就从班级资料里消失了，问答也查不到。`)) return;
+  try {
+    await api(`/api/kb/${id}`, { method: 'DELETE' });
+  } catch (e) {
+    alert('删除失败：' + e.message);
+    return;
+  }
+  if (editingKbId === id) cancelEditKb();
+  await loadKb();
+}
+
+// ==================== 6. 提醒（每 30 秒轮询） ====================
+
+async function pollReminders() {
+  if (!currentUser) return;
+  try {
+    const items = await api('/api/reminders?user_id=' + currentUser.id);
+    items.forEach((r) => showToast(r));
+  } catch (e) {
+    // 轮询失败静默处理，不要打扰用户
+  }
+}
+
+function showToast(r) {
+  if (document.querySelector(`[data-rid="${r.id}"]`)) return; // 同一条不重复弹
+  const div = document.createElement('div');
+  div.className = 'toast';
+  div.dataset.rid = r.id;
+  div.innerHTML = `<span class="close">✕</span><b>⏰ 提醒</b>${esc(r.content)}`;
+  div.querySelector('.close').onclick = async () => {
+    div.remove();
+    await api(`/api/reminders/${r.id}/ack`, { method: 'POST' });
+  };
+  $('toasts').appendChild(div);
+  // 15 秒后自动淡出（但记录仍算未读，下次进来还会弹）
+  setTimeout(() => div.remove(), 15000);
+}
+
+// ==================== 7. 页面切换 + 事件绑定 ====================
+
+function switchPage(name) {
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.page === name));
+  document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + name));
+  if (name === 'todo') loadTodos();
+  if (name === 'admin') loadKb();
+}
+
+function bindEvents() {
+  document.querySelectorAll('.tab').forEach((t) => {
+    t.onclick = () => switchPage(t.dataset.page);
+  });
+  $('loginBtn').onclick = doLogin;
+  $('nameInput').onkeydown = (e) => { if (e.key === 'Enter') doLogin(); };
+
+  $('parseBtn').onclick = doParse;
+  $('sampleBtn').onclick = () => { $('rawText').value = SAMPLE; $('rawText').focus(); };
+  $('gotoTodoBtn').onclick = () => switchPage('todo');
+  $('addTaskBtn').onclick = addTaskFromResult;
+
+  $('askBtn').onclick = doAsk;
+  $('askInput').onkeydown = (e) => { if (e.key === 'Enter') doAsk(); };
+  document.querySelectorAll('.chip').forEach((c) => {
+    c.onclick = () => { $('askInput').value = c.dataset.q; doAsk(); };
+  });
+
+  $('kbAddBtn').onclick = addKb;
+  $('kbCancelBtn').onclick = cancelEditKb;
+}
+
+// ==================== 8. 启动 ====================
+
+bindEvents();
+renderWho();
+if (currentUser) {
+  loadTodos();
+  pollReminders();
+}
+setInterval(pollReminders, 30000); // 30 秒问一次有没有新提醒

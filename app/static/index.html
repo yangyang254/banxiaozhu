@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>班小助 BanXiaoZhu</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <!-- 顶部：身份 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo">班</span>
+      <div>
+        <h1>班小助 <small>BanXiaoZhu</small></h1>
+        <p class="slogan">通知不再漏，待办不再忘，事务不再问三遍</p>
+      </div>
+    </div>
+    <div class="who">
+      <input id="nameInput" type="text" placeholder="输入你的名字" />
+      <select id="roleSelect">
+        <option value="student">同学</option>
+        <option value="committee">班委</option>
+      </select>
+      <button id="loginBtn" class="btn">进入</button>
+      <span id="whoami" class="whoami"></span>
+    </div>
+  </header>
+
+  <!-- 导航 -->
+  <nav class="tabs">
+    <button class="tab active" data-page="parse">① 通知解析</button>
+    <button class="tab" data-page="todo">② 我的待办 <em id="todoBadge" class="badge hidden">0</em></button>
+    <button class="tab" data-page="ask">③ 班级问答</button>
+    <button class="tab" data-page="admin">④ 班委发布</button>
+  </nav>
+
+  <main>
+    <!-- ============ 页面 1：通知解析 ============ -->
+    <section id="page-parse" class="page active">
+      <div class="grid2">
+        <div class="card">
+          <h2>把通知贴进来</h2>
+          <p class="hint">班级群里复制的文字、临时通知，直接粘。点“载入示例”看效果。</p>
+          <textarea id="rawText" rows="12"
+            placeholder="例：@全体成员 请于11月10日18:00前，到实验楼A302交学生证复印件1份、一寸照片1张，逾期不候。"></textarea>
+          <div class="row">
+            <button id="parseBtn" class="btn primary">解析成卡片</button>
+            <button id="sampleBtn" class="btn ghost">载入示例</button>
+            <span id="parseState" class="state"></span>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>解析结果</h2>
+          <div id="resultEmpty" class="empty">左边贴一条通知，这里会出现结构化卡片。</div>
+          <div id="resultBox" class="hidden">
+            <div class="confbar">
+              <span>整体置信度</span>
+              <b id="overallConf">--</b>
+              <span id="needConfirmTag" class="tag warn hidden">待人工确认</span>
+            </div>
+            <table class="fields">
+              <thead><tr><th>字段</th><th>内容</th><th>出处</th></tr></thead>
+              <tbody id="fieldRows"></tbody>
+            </table>
+            <p class="foot" id="modelInfo"></p>
+            <div class="row">
+              <button id="addTaskBtn" class="btn primary">＋ 加入我的待办</button>
+              <button id="gotoTodoBtn" class="btn ghost">去看待办 →</button>
+              <span id="addTaskState" class="state"></span>
+            </div>
+            <div class="evidence-box">
+              <div class="evidence-title">原文（<span class="mark-demo">黄色</span>=模型标注的出处，点字段行可对照）</div>
+              <pre id="rawEcho"></pre>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ============ 页面 2：我的待办 ============ -->
+    <section id="page-todo" class="page">
+      <div class="card">
+        <h2>我的待办</h2>
+        <p class="hint">解析完通知，点「加入我的待办」才会进这里。每条可以 编辑 标题/时间、删除；快到期会标红。到点前 1 天 / 2 小时 / 10 分钟会自动提醒。</p>
+        <ul id="todoList" class="todo-list"></ul>
+        <div id="todoEmpty" class="empty">还没有待办，先去「通知解析」贴一条通知。</div>
+      </div>
+    </section>
+
+    <!-- ============ 页面 3：班级问答 ============ -->
+    <section id="page-ask" class="page">
+      <div class="card">
+        <h2>班级问答</h2>
+        <p class="hint">只回答班级资料里有的内容，查不到会直接说“没有”，不会瞎编。</p>
+        <div class="row">
+          <input id="askInput" class="grow" type="text" placeholder="例：学生证丢了怎么补办？" />
+          <button id="askBtn" class="btn primary">提问</button>
+        </div>
+        <div class="chips">
+          <span class="chip" data-q="学生证丢了怎么补办？">学生证丢了怎么补办？</span>
+          <span class="chip" data-q="请假怎么走流程？">请假怎么走流程？</span>
+          <span class="chip" data-q="教室怎么借用？">教室怎么借用？</span>
+        </div>
+        <div id="answerBox" class="answer hidden"></div>
+        <div id="sourceBox" class="sources"></div>
+      </div>
+    </section>
+
+    <!-- ============ 页面 4：班委发布 ============ -->
+    <section id="page-admin" class="page">
+      <div class="card">
+        <h2>班委发布知识</h2>
+        <p class="hint">把常被问的问题和答案录进班级资料，问答就会照着它回答。录入越多，答疑越准；已录入的可以点右边的「编辑」「删除」改。</p>
+        <input id="kbQ" type="text" placeholder="问题，例：奖学金材料交到哪？" />
+        <textarea id="kbA" rows="4" placeholder="答案：材料、地点、时间、谁负责"></textarea>
+        <div class="row">
+          <button id="kbAddBtn" class="btn primary">保存到班级资料</button>
+          <button id="kbCancelBtn" class="btn ghost hidden">取消编辑</button>
+          <span id="kbState" class="state"></span>
+        </div>
+      </div>
+      <div class="card">
+        <h2>当前班级资料（<span id="kbCount">0</span> 条）</h2>
+        <ul id="kbList" class="kb-list"></ul>
+      </div>
+    </section>
+  </main>
+
+  <!-- 提醒气泡 -->
+  <div id="toasts" class="toasts"></div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
