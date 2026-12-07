@@ -1,0 +1,10 @@
+.venv/
+data/
+__pycache__/
+*.pyc
+.env
+*.db
+# SQLite 开 WAL 后会生成 -wal / -shm 旁文件，*.db 匹配不到它们，单独排除
+*.db-wal
+*.db-shm
+backup/

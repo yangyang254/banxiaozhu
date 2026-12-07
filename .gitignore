@@ -5,6 +5,15 @@ __pycache__/
 *.db
 *.log
 
+# 密钥（.env 里是真实 API Key，任何层级都不许进仓库）
+.env
+.env.local
+.env.*.local
+
+# SQLite WAL 旁文件
+*.db-wal
+*.db-shm
+
 # 系统
 .DS_Store
 Thumbs.db

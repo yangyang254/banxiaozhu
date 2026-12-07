@@ -1,0 +1,12 @@
+# 虚拟环境（每个人自己电脑上重建，不要提交）
+.venv/
+__pycache__/
+*.pyc
+
+# key 和数据库绝对不能提交
+.env
+*.db
+*.db-wal
+*.db-shm
+data/
+backup/
