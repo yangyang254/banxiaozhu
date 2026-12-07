@@ -65,8 +65,28 @@ const store = {
   },
 };
 
-let currentUser = store.get_user === undefined ? store.user : store.user;
+let currentUser = store.user; // 刷新页面后从 localStorage 恢复，不用重新输入
 let lastResult = null; // 最近一次解析结果，供“去待办”等按钮用
+
+/* 已经弹过的提醒 id。
+   气泡 15 秒后只是“视觉上”消失，服务端仍然是未读，30 秒轮询会把它再下发一遍——
+   用户不点 ✕ 就会被每 30 秒骚扰一次（beta 修的就是这个）。
+   这里记一份，同一会话内同一条只弹一次；存进 sessionStorage，刷新页面也不重复。
+   点 ✕ 会调 ack 接口，服务端就不再下发。 */
+const seenReminders = (() => {
+  try { return new Set(JSON.parse(sessionStorage.getItem('bxz_seen_rm') || '[]')); }
+  catch { return new Set(); }
+})();
+
+function markReminderSeen(id) {
+  seenReminders.add(id);
+  try { sessionStorage.setItem('bxz_seen_rm', JSON.stringify([...seenReminders])); } catch {}
+}
+
+function clearReminderSeen() {
+  seenReminders.clear();
+  try { sessionStorage.removeItem('bxz_seen_rm'); } catch {}
+}
 
 // ==================== 1. 登录 ====================
 
@@ -79,6 +99,7 @@ async function doLogin() {
       method: 'POST',
       body: JSON.stringify({ name, role }),
     });
+    if (!currentUser || currentUser.id !== user.id) clearReminderSeen(); // 换人了，提醒重新计
     currentUser = user;
     store.user = user;
     renderWho();
@@ -89,14 +110,28 @@ async function doLogin() {
   }
 }
 
+function isCommittee() {
+  return !!currentUser && currentUser.role === 'committee';
+}
+
+/** 按角色收口「班委发布」入口：同学看不到页签，也不能直接跳进去。
+ *  注意：这只是前端遮挡，真正的权限校验在后端（beta 的鉴权任务）。 */
+function applyRole() {
+  const tab = document.querySelector('.tab[data-page="admin"]');
+  if (tab) tab.classList.toggle('hidden', !isCommittee());
+  if (!isCommittee() && $('page-admin').classList.contains('active')) switchPage('parse');
+}
+
 function renderWho() {
   if (!currentUser) {
     $('whoami').textContent = '';
+    applyRole();
     return;
   }
   $('whoami').textContent = `${currentUser.name}（${currentUser.role === 'committee' ? '班委' : '同学'}）`;
   $('nameInput').value = currentUser.name;
   $('roleSelect').value = currentUser.role;
+  applyRole();
 }
 
 function requireUser() {
@@ -378,6 +413,7 @@ async function loadKb() {
 
 /** 点「编辑」：把这条装回上面的表单，按钮变“保存修改” */
 function startEditKb(id) {
+  if (!isCommittee()) { alert('只有班委能维护班级资料'); return; }
   const item = kbCache.find((i) => i.id === id);
   if (!item) return;
   editingKbId = id;
@@ -402,6 +438,7 @@ function cancelEditKb() {
 }
 
 async function addKb() {
+  if (!isCommittee()) { alert('只有班委能维护班级资料'); return; }
   const question = $('kbQ').value.trim();
   const answer = $('kbA').value.trim();
   if (!question || !answer) { alert('问题和答案都要填'); return; }
@@ -423,6 +460,7 @@ async function addKb() {
 }
 
 async function removeKb(id) {
+  if (!isCommittee()) { alert('只有班委能维护班级资料'); return; }
   const item = kbCache.find((i) => i.id === id);
   const name = item ? item.question : '第 ' + id + ' 条';
   if (!confirm(`确定删除「${name}」？\n删除后这条就从班级资料里消失了，问答也查不到。`)) return;
@@ -449,7 +487,9 @@ async function pollReminders() {
 }
 
 function showToast(r) {
-  if (document.querySelector(`[data-rid="${r.id}"]`)) return; // 同一条不重复弹
+  // 同一条只弹一次：既挡同屏重复，也挡“15 秒淡出后下一轮轮询又弹”
+  if (seenReminders.has(r.id)) return;
+  if (document.querySelector(`[data-rid="${r.id}"]`)) return;
   const div = document.createElement('div');
   div.className = 'toast';
   div.dataset.rid = r.id;
@@ -459,13 +499,16 @@ function showToast(r) {
     await api(`/api/reminders/${r.id}/ack`, { method: 'POST' });
   };
   $('toasts').appendChild(div);
-  // 15 秒后自动淡出（但记录仍算未读，下次进来还会弹）
+  markReminderSeen(r.id); // 立刻记账：自动淡出以后不再重复弹
+  // 15 秒后自动淡出。服务端仍算未读，所以换一个新标签页/新会话打开时还会提示一次，
+  // 同一个标签页内（含刷新）不会重复弹。
   setTimeout(() => div.remove(), 15000);
 }
 
 // ==================== 7. 页面切换 + 事件绑定 ====================
 
 function switchPage(name) {
+  if (name === 'admin' && !isCommittee()) return; // 同学没有班委入口，不许手滑跳进去
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.page === name));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + name));
   if (name === 'todo') loadTodos();
