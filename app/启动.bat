@@ -14,6 +14,9 @@ echo.
 where python >nul 2>nul
 if errorlevel 1 goto NOPY
 
+python -c "import sys; sys.exit(0 if sys.version_info >= (3,10) else 1)" >nul 2>nul
+if errorlevel 1 goto OLDPY
+
 if not exist ".venv\Scripts\python.exe" goto MAKEVENV
 goto CHECKDEPS
 
@@ -47,8 +50,18 @@ echo 服务已停止。按任意键关闭窗口。
 pause >nul
 exit /b 0
 
+:OLDPY
+echo [错误] Python 版本过低：本项目需要 Python 3.10 或更高版本。
+echo        原因：代码里用了 X ^| None 这种写法，Python 3.9 会在启动时直接报错。
+echo        当前版本：
+python -V
+echo        请到 https://www.python.org/downloads/ 安装 3.10 及以上版本后重试。
+echo.
+pause
+exit /b 1
+
 :NOPY
-echo [错误] 没找到 python。请先安装 Python 3.9 以上版本，
+echo [错误] 没找到 python。请先安装 Python 3.10 以上版本，
 echo        安装时务必勾选 "Add Python to PATH"，然后重新双击本文件。
 echo.
 pause
