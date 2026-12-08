@@ -9,6 +9,7 @@ llm.py —— 调 DeepSeek 接口的唯一出口
 import json
 import os
 import re
+from datetime import date, datetime, timedelta
 
 import httpx
 
@@ -68,6 +69,117 @@ def chat(messages, json_mode=False, temperature=0.2) -> str:
 
 FIELDS = ["title", "deadline", "location", "materials", "action"]
 
+# 事实型字段：原文里能逐字核对的东西（日期、地点、材料）。
+# 出处核不到就必须丢掉，否则等于让用户相信一个编造的数字。
+STRICT_FIELDS = ("deadline", "location", "materials")
+# 摘要型字段：本来就是模型归纳出来的句子（标题、待办动作），不强求逐字出现；
+# 但出处核不到时置信度归 0，界面上会自动变成“待确认”。
+SUMMARY_FIELDS = ("title", "action")
+
+_PUNCT = set("，,。.、；;：:！!？?“”\"'‘’（）()【】[]《》〈〉…—－—_/\\|·~～　")
+_CJK_NUM = {"零": 0, "一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+_WEEK_IDX = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
+
+
+def _norm(s: str) -> str:
+    """去掉空白与标点、统一小写：判断“写法不同但指的是同一句话”"""
+    if not s:
+        return ""
+    return "".join(ch.lower() for ch in s if not ch.isspace() and ch not in _PUNCT)
+
+
+def _cjk_int(s: str) -> int:
+    """阿拉伯数字或中文数字 → int，认不出来返回 -1"""
+    if s.isdigit():
+        return int(s)
+    if s in _CJK_NUM:
+        return _CJK_NUM[s]
+    if len(s) == 2 and s[0] == "十":          # 十一 ~ 十九
+        return 10 + _CJK_NUM.get(s[1], 0)
+    if len(s) == 2 and s[1] == "十":          # 二十 / 三十
+        return _CJK_NUM.get(s[0], 0) * 10
+    if len(s) == 3 and s[1] == "十":          # 二十五
+        return _CJK_NUM.get(s[0], 0) * 10 + _CJK_NUM.get(s[2], 0)
+    return -1
+
+
+def _dates_in(s: str, ref: date) -> set:
+    """认出这段文字里所有的日期，返回 {'YYYY-MM-DD'}
+
+    支持：2026-11-04 / 2026年11月4日 / 11月4日 / 十一月四日
+          今天 / 明天 / 后天 / 大后天 / 本周三 / 下周三 / 下下周一
+    目的只有一个：让“下周三”和“11月4日”能对上，而不是当成两个不同的东西。
+    """
+    s = s or ""
+    out = set()
+    num = r"\d{1,2}|[一二三四五六七八九十]{1,3}"
+    for y, m, d in re.findall(rf"(?:(20\d{{2}})\s*[-/年]\s*)?({num})\s*[-/月]\s*({num})\s*[日号]?", s):
+        mi, di = _cjk_int(m), _cjk_int(d)
+        if mi < 1 or mi > 12 or di < 1 or di > 31:
+            continue
+        year = int(y) if y else ref.year
+        try:
+            got = date(year, mi, di)
+        except ValueError:
+            continue
+        if not y and got < ref - timedelta(days=180):   # “1月5日”出现在年底 → 指明年
+            try:
+                got = date(year + 1, mi, di)
+            except ValueError:
+                continue
+        out.add(got.isoformat())
+
+    for word, delta in (("今天", 0), ("明天", 1), ("后天", 2), ("大后天", 3)):
+        if word in s:
+            out.add((ref + timedelta(days=delta)).isoformat())
+
+    for m in re.finditer(r"(下下|下|本|这)?\s*(?:周|星期|礼拜)\s*([一二三四五六日天])", s):
+        prefix = m.group(1) or "本"
+        shift = {"本": 0, "这": 0, "下": 7, "下下": 14}[prefix]
+        monday = ref - timedelta(days=ref.weekday())
+        out.add((monday + timedelta(days=shift + _WEEK_IDX[m.group(2)])).isoformat())
+    return out
+
+
+def _evidence_ok(ev: str, field: str, value, raw_text: str, ref: date) -> bool:
+    """这条出处能不能被原文核实
+
+    四条通道，命中任意一条就算核实：
+      1. 逐字出现在原文里（最严，也是文档原始规则）
+      2. 忽略标点与空白后出现在原文里（“实验楼 A302”≈“实验楼A302”）
+      3. 地点：允许“实验楼A302”与“实验楼A302办公室”这种包含关系
+      4. 日期：语义等价即可（“下周三前”≈“11月4日前”）
+    """
+    ev = (ev or "").strip()
+    if not ev:
+        return False
+    if ev in raw_text:
+        return True
+
+    n_ev, n_raw = _norm(ev), _norm(raw_text)
+    if not n_ev:
+        return False
+    if n_ev in n_raw:
+        return True
+
+    n_val = _norm(value if isinstance(value, str) else "")
+    if field == "location" and n_val and (n_val in n_ev or n_ev in n_val):
+        if n_val in n_raw or n_ev in n_raw:
+            return True
+
+    if field == "deadline" or re.search(r"[日号月周]", ev):
+        if _dates_in(ev, ref) & _dates_in(raw_text, ref):
+            return True
+    return False
+
+
+def _ref_date(today: str) -> date:
+    """把接口传进来的 today 字符串变成日期；取不到就用本机日期"""
+    try:
+        return datetime.strptime((today or "")[:10], "%Y-%m-%d").date()
+    except ValueError:
+        return date.today()
+
 
 def parse_notice(text: str, today: str, weekday: str) -> dict:
     """把通知原文变成结构化字段。返回 {'fields':..., 'confidence':..., 'evidence':..., 'model':...}"""
@@ -80,7 +192,8 @@ def parse_notice(text: str, today: str, weekday: str) -> dict:
         temperature=0.1,
     )
     data = _loads_json(raw)
-    if data is None:
+    from_model = data is not None
+    if not from_model:
         # 模型偶尔会不听话（返回带 ```json 的文本），先抢救一次，还不行就走规则兜底
         data = _fallback_extract(text)
         used_model = MODEL + "（规则兜底）"
@@ -90,14 +203,6 @@ def parse_notice(text: str, today: str, weekday: str) -> dict:
     fields = {k: data.get(k) for k in FIELDS}
     if not isinstance(fields.get("materials"), list):
         fields["materials"] = []
-    # 只保留原文里真实出现过的 evidence，防止模型编造出处
-    evidence = {}
-    for k in FIELDS:
-        ev = (data.get("evidence") or {}).get(k)
-        if isinstance(ev, str) and ev.strip() and ev.strip() in text:
-            evidence[k] = ev.strip()
-        else:
-            evidence[k] = None
 
     conf = {}
     for k in FIELDS:
@@ -106,7 +211,33 @@ def parse_notice(text: str, today: str, weekday: str) -> dict:
             conf[k] = round(float(v), 2)
         except (TypeError, ValueError):
             conf[k] = 0.0
-    return {"fields": fields, "confidence": conf, "evidence": evidence, "model": used_model}
+
+    evidence = {k: None for k in FIELDS}
+    unverified = []
+    if from_model:
+        # 出处校验：原文里核不到的字段，不许再挂着 0.9 的“可信”
+        ref = _ref_date(today)
+        raw_ev = data.get("evidence") or {}
+        for k in FIELDS:
+            ev = raw_ev.get(k)
+            if isinstance(ev, str) and _evidence_ok(ev, k, fields.get(k), text, ref):
+                evidence[k] = ev.strip()
+                continue
+            evidence[k] = None
+            if not fields.get(k):
+                continue                      # 本来就没抽到，不用处理
+            unverified.append(k)
+            if k in STRICT_FIELDS:
+                # 事实型字段：真丢弃，宁可让用户手填，也不给一个假数
+                fields[k] = [] if k == "materials" else None
+            conf[k] = 0.0                     # 摘要型字段保留文字，但降级为“待确认”
+    else:
+        # 规则兜底本来就给不出逐字出处，置信度 0.4 已低于阈值，交给用户确认
+        diff = data.get("evidence") or {}
+        evidence = {k: diff.get(k) for k in FIELDS}
+
+    return {"fields": fields, "confidence": conf, "evidence": evidence,
+            "model": used_model, "unverified": unverified}
 
 
 def _loads_json(raw: str):
