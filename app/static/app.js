@@ -67,6 +67,7 @@ const store = {
 
 let currentUser = store.user; // 刷新页面后从 localStorage 恢复，不用重新输入
 let lastResult = null; // 最近一次解析结果，供“去待办”等按钮用
+let lastRawText = ''; // 这张卡片对应的原文，行内修正后要重绘黄色出处
 
 /* 已经弹过的提醒 id。
    气泡 15 秒后只是“视觉上”消失，服务端仍然是未读，30 秒轮询会把它再下发一遍——
@@ -151,6 +152,17 @@ const SAMPLE = `@全体成员 【紧急】奖学金材料收集
 3. 个人申请书（800字以内）
 逾期不再受理，谢谢配合！`;
 
+/** 解析中的骨架屏：把版面占住，用户不会以为页面卡住了 */
+function showSkeleton() {
+  $('resultEmpty').classList.add('hidden');
+  $('resultBox').classList.add('hidden');
+  $('resultSkeleton').classList.remove('hidden');
+}
+
+function hideSkeleton() {
+  $('resultSkeleton').classList.add('hidden');
+}
+
 async function doParse() {
   if (!requireUser()) return;
   const text = $('rawText').value.trim();
@@ -161,6 +173,8 @@ async function doParse() {
   }
   const btn = $('parseBtn');
   btn.disabled = true;
+  $('sampleBtn').disabled = true;
+  showSkeleton();
   $('parseState').textContent = '模型正在解析……';
   $('parseState').className = 'state';
   try {
@@ -168,51 +182,149 @@ async function doParse() {
       method: 'POST',
       body: JSON.stringify({ text, user_id: currentUser.id }),
     });
+    data.edited_count = 0; // 新一轮解析，人工修正计数清零
     lastResult = data;
     renderResult(data, text);
     $('parseState').textContent = '解析完成，需要的话点右边“加入我的待办”';
     $('parseState').className = 'state';
   } catch (e) {
+    hideSkeleton();
+    // 失败时不要留一张空版面：有上一张卡片就还原它，没有就回到空状态
+    if (lastResult) renderResult(lastResult, lastRawText);
+    else $('resultEmpty').classList.remove('hidden');
     $('parseState').textContent = '解析失败：' + e.message;
     $('parseState').className = 'state err';
   } finally {
     btn.disabled = false;
+    $('sampleBtn').disabled = false;
   }
 }
 
 function renderResult(data, rawText) {
+  hideSkeleton();
+  lastRawText = rawText;
   $('resultEmpty').classList.add('hidden');
   $('resultBox').classList.remove('hidden');
-
-  const pct = Math.round((data.overall_confidence || 0) * 100);
-  $('overallConf').textContent = pct + '%';
-  $('needConfirmTag').classList.toggle('hidden', !data.need_confirm);
-  $('modelInfo').textContent = `解析模型：${data.model}　｜　置信度低于 75% 的字段会自动标黄，建议人工核对`;
 
   // 每次新解析，把“加入待办”按钮恢复成可点、状态清空
   $('addTaskBtn').disabled = false;
   $('addTaskState').textContent = '';
   $('addTaskState').className = 'state';
 
-  // 字段表：一行一个字段，标出置信度、原文出处
+  $('modelInfo').textContent = `解析模型：${data.model}　｜　置信度低于 75% 的字段会自动标黄，点右侧「改」可就地修正`;
+  renderFields();
+  recalcOverall();
+}
+
+/** 置信度标识：已修正 > 待确认 > 可信 */
+function fieldTag(f) {
+  if (f.edited) return { cls: 'tag ok', txt: '已修正' };
+  if (f.value == null) return { cls: 'tag warn', txt: '未抽取' };
+  if (f.need_confirm || f.confidence < 0.75) return { cls: 'tag warn', txt: '待确认' };
+  return { cls: 'tag ok', txt: '可信' };
+}
+
+/** 只重绘字段表：行内修正后调用，不动“加入待办”那一行的状态 */
+function renderFields() {
   const tbody = $('fieldRows');
   tbody.innerHTML = '';
-  data.fields.forEach((f) => {
+  lastResult.fields.forEach((f, i) => {
     const tr = document.createElement('tr');
-    if (f.need_confirm) tr.className = 'low';
-    const tagCls = f.need_confirm ? 'tag warn' : 'tag ok';
-    const tagTxt = f.value == null ? '未抽取' : (f.confidence >= 0.75 ? '可信' : '待确认');
+    if (f.need_confirm && !f.edited) tr.className = 'low';
+    const tag = fieldTag(f);
     tr.innerHTML = `
       <td class="field-name">${esc(f.label)}</td>
-      <td>${f.value == null ? '<span style="color:#97a1b2">原文里没有</span>' : esc(f.value)}
-        <span class="${tagCls}">${tagTxt} ${Math.round((f.confidence || 0) * 100)}%</span></td>
+      <td>
+        <span class="fix" data-act="fix" title="直接修正这个字段">改</span>
+        ${f.value == null ? '<span class="muted">原文里没有</span>' : esc(f.value)}
+        <span class="${tag.cls}">${tag.txt} ${Math.round((f.confidence || 0) * 100)}%</span>
+      </td>
       <td class="ev">${f.evidence ? '「' + esc(f.evidence) + '」' : '—'}</td>`;
-    // 点这一行，就在右侧原文里高亮对应片段
-    tr.onclick = () => highlight(rawText, f.evidence);
+    // 点这一行，就在右侧原文里高亮对应片段；点「改」或正在改的这一格不触发
+    tr.onclick = (e) => {
+      if (e.target.dataset.act === 'fix') return;
+      if (e.target.closest('.cell-edit')) return;
+      highlight(lastRawText, f.evidence);
+    };
+    tr.querySelector('[data-act="fix"]').onclick = () => startEditField(i);
     tbody.appendChild(tr);
   });
+  renderRaw(lastRawText, lastResult.fields.map((f) => f.evidence).filter(Boolean));
+}
 
-  renderRaw(rawText, data.fields.map((f) => f.evidence).filter(Boolean));
+/** 点「改」：这一格变成输入框，回车/保存即生效（不刷新整张卡片） */
+function startEditField(i) {
+  const f = lastResult && lastResult.fields[i];
+  if (!f) return;
+  const tr = $('fieldRows').children[i];
+  if (!tr) return;
+  const cell = tr.children[1];
+  const multi = f.key === 'materials' || String(f.value || '').length > 26;
+  cell.innerHTML = `
+    <div class="cell-edit">
+      ${multi
+        ? `<textarea class="e-val" rows="2">${esc(f.value || '')}</textarea>`
+        : `<input class="e-val" type="text" value="${esc(f.value || '')}" />`}
+      <button class="btn primary sm" data-act="save">保存</button>
+      <button class="btn ghost sm" data-act="cancel">取消</button>
+    </div>`;
+  const input = cell.querySelector('.e-val');
+  input.focus();
+  if (!multi) input.select();
+  cell.querySelector('[data-act="save"]').onclick = () => saveFieldEdit(i, input.value);
+  cell.querySelector('[data-act="cancel"]').onclick = () => renderFields();
+  input.onkeydown = (e) => {
+    if (e.key === 'Enter' && !multi) { e.preventDefault(); saveFieldEdit(i, input.value); }
+    if (e.key === 'Escape') { e.preventDefault(); renderFields(); }
+  };
+}
+
+/** 保存一处人工修正：字段置信度视为 1.0（人说了算），并同步到“加入待办”的建议值 */
+function saveFieldEdit(i, raw) {
+  const f = lastResult.fields[i];
+  const val = String(raw == null ? '' : raw).trim();
+  f.value = val || null;
+  f.confidence = val ? 1 : 0;
+  f.need_confirm = !val;
+  f.edited = true;
+  f.evidence = val ? (f.evidence || null) : null; // 清空字段时，出处也一起作废
+
+  if (val && f.key === 'title') lastResult.suggest.title = val;
+  if (f.key === 'deadline') lastResult.suggest.due_at = val ? normalizeDue(val) : null;
+
+  lastResult.edited_count = (lastResult.edited_count || 0) + 1;
+  const hint = $('editHint');
+  hint.textContent = `已人工修正 ${lastResult.edited_count} 处，修正后的值会直接用于「加入我的待办」`;
+  hint.classList.remove('hidden');
+
+  renderFields();
+  recalcOverall();
+}
+
+/** 把“11月8日18:00”这类写法尽量转成 2026-11-08T18:00，转不出来就返回 null */
+function normalizeDue(v) {
+  const s = String(v == null ? '' : v).trim();
+  if (!s) return null;
+  if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) return s;
+  const m = s.match(/(\d{1,2})\s*[-月/]\s*(\d{1,2})\s*日?\s*(\d{1,2})?\s*[:：时点]?\s*(\d{1,2})?/);
+  if (!m) return null;
+  const pad = (n) => String(n).padStart(2, '0');
+  const year = new Date().getFullYear();
+  return `${year}-${pad(m[1])}-${pad(m[2])}T${pad(m[3] || 23)}:${pad(m[4] || 0)}`;
+}
+
+/** 整体置信度取关键三项（事项/截止/地点）的平均值，和首页算法保持一致 */
+function recalcOverall() {
+  if (!lastResult) return;
+  const keys = ['title', 'deadline', 'location'];
+  const sum = keys.reduce((acc, k) => {
+    const f = lastResult.fields.find((x) => x.key === k);
+    return acc + (f && f.confidence ? f.confidence : 0);
+  }, 0);
+  const overall = Math.round((sum / keys.length) * 100) / 100;
+  lastResult.overall_confidence = overall;
+  $('overallConf').textContent = Math.round(overall * 100) + '%';
+  $('needConfirmTag').classList.toggle('hidden', overall >= 0.75);
 }
 
 /** 把原文渲染到 <pre>，并把哪些“出处片段”用黄色标出来 */

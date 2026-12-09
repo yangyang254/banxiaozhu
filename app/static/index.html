@@ -54,6 +54,19 @@
         <div class="card">
           <h2>解析结果</h2>
           <div id="resultEmpty" class="empty">左边贴一条通知，这里会出现结构化卡片。</div>
+
+          <!-- 解析中：骨架屏。模型通常要 3–5 秒才回，先占住版面，
+               避免用户（和发布会台下的观众）盯着空白猜是不是卡死了 -->
+          <div id="resultSkeleton" class="sk-wrap hidden">
+            <div class="sk sk-bar"></div>
+            <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
+            <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
+            <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
+            <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
+            <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
+            <p class="sk-tip">模型正在读这条通知，通常 3–5 秒</p>
+          </div>
+
           <div id="resultBox" class="hidden">
             <div class="confbar">
               <span>整体置信度</span>
@@ -64,6 +77,7 @@
               <thead><tr><th>字段</th><th>内容</th><th>出处</th></tr></thead>
               <tbody id="fieldRows"></tbody>
             </table>
+            <p class="foot hidden" id="editHint"></p>
             <p class="foot" id="modelInfo"></p>
             <div class="row">
               <button id="addTaskBtn" class="btn primary">＋ 加入我的待办</button>
