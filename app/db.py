@@ -8,6 +8,7 @@ db.py —— 数据库（SQLite，零配置，一个文件就是整个数据库�
 以后要换成 MySQL/PostgreSQL，只改这个文件里的连接方式即可，其它代码不动。
 """
 import os
+import re
 import sys
 import sqlite3
 from datetime import datetime, timedelta
@@ -43,12 +44,25 @@ CREATE TABLE IF NOT EXISTS notices (
     title       TEXT,
     deadline    TEXT,                              -- ISO 时间字符串，如 2026-11-10T18:00
     location    TEXT,
-    materials   TEXT,                              -- JSON 数组字符串，如 ["身份证复印件"]
+    materials   TEXT,                              -- 【兼容列】JSON 数组字符串，如 ["身份证复印件"]
+                                                   -- 真实数据在 notice_materials 明细表，这里只是镜像，
+                                                   -- 保证老版本/回滚后仍能读到材料清单
     action      TEXT,                              -- 需要做什么
     confidence  REAL,                              -- 0~1，模型自评置信度
     model       TEXT,                              -- 用了哪个模型，便于追溯
     created_by  INTEGER,
     created_at  TEXT NOT NULL
+);
+
+-- 通知所需材料：一条通知 N 行，一行一项。
+-- 以前整串塞在 notices.materials 的 JSON 里，改一项要重写整串、也没法按项统计；
+-- 拆成明细行之后可以逐项修改（用户纠错用），序号 idx 就是展示顺序。
+CREATE TABLE IF NOT EXISTS notice_materials (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    notice_id  INTEGER NOT NULL,
+    idx        INTEGER NOT NULL,                   -- 展示顺序，从 1 开始
+    name       TEXT NOT NULL,
+    UNIQUE(notice_id, idx)
 );
 
 -- 待办：从通知里生成，一条待办属于一个人
@@ -81,6 +95,16 @@ CREATE TABLE IF NOT EXISTS kb (
     answer     TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+-- 索引：只给真正会扫表的三个查询加，别的不加（索引也占空间、写时还要维护）
+-- ① 「我的待办」「扫描待办」都是按 user_id / status 过滤
+CREATE INDEX IF NOT EXISTS idx_tasks_user   ON tasks(user_id, status);
+-- ② 提醒扫描按 due_at 找未完成待办（没有截止时间的行不进来，用条件索引更小）
+CREATE INDEX IF NOT EXISTS idx_tasks_due    ON tasks(due_at) WHERE due_at IS NOT NULL;
+-- ③ 前端每 30 秒拉未读提醒：task_id 关联 + acked_at 为空过滤
+CREATE INDEX IF NOT EXISTS idx_reminders_ack ON reminders(task_id, acked_at);
+-- ④ 材料明细按通知取（新表上的关联查询，不加就是全表扫）
+CREATE INDEX IF NOT EXISTS idx_mat_notice   ON notice_materials(notice_id);
 """
 
 # 提醒的三档提前量（分钟）
@@ -92,17 +116,30 @@ REMIND_LEVELS = [
 
 
 def conn():
-    """拿一个数据库连接。每次用都新开，简单可靠（SQLite 支持多线程各开各的）"""
+    """拿一个数据库连接。每次用都新开，简单可靠（SQLite 支持多线程各开各的）
+
+    busy_timeout：另一个线程正在写的时候，先等 5 秒再报 "database is locked"。
+    扫描线程每 60 秒写一次提醒，和页面的写操作会撞上，这一行就是为它们让路。
+    """
     c = sqlite3.connect(DB_PATH, timeout=10)
     c.row_factory = sqlite3.Row  # 这样查询结果可以像字典一样 c["name"] 取值
+    c.execute("pragma busy_timeout=5000")
     return c
 
 
 def init_db():
-    """初始化：建表 + 种子数据（只在空库时插入示例知识库）"""
-    with conn() as c:
+    """初始化：开 WAL + 建表 + 回填老数据 + 种子数据（只在空库时插入示例知识库）"""
+    c = conn()
+    try:
+        # WAL：读不挡写。默认的 rollback journal 下，页面正在读时扫描线程写提醒会互等；
+        # 开了 WAL 之后读和写各走各的，几十人的班级完全够用（仍只支持单写者，够用）
+        c.execute("pragma journal_mode=WAL")
         c.executescript(SCHEMA)
+        _migrate_materials(c)
+        c.commit()  # 迁移是写入，必须显式提交：这里是裸连接，不走 with 的自动 commit
         n = c.execute("select count(*) from kb").fetchone()[0]
+    finally:
+        c.close()
     if n == 0:
         seed_kb()
 
@@ -161,6 +198,7 @@ def get_user(uid: int):
 
 # ---------------- 通知与待办 ----------------
 def save_notice(raw_text, fields, confidence, model, uid) -> int:
+    items = _clean_materials(fields.get("materials"))
     with conn() as c:
         cur = c.execute(
             """insert into notices(raw_text, title, deadline, location, materials, action,
@@ -171,7 +209,7 @@ def save_notice(raw_text, fields, confidence, model, uid) -> int:
                 fields.get("title"),
                 fields.get("deadline"),
                 fields.get("location"),
-                json_dumps(fields.get("materials") or []),
+                json_dumps(items),  # 兼容镜像；读取以明细表为准
                 fields.get("action"),
                 confidence,
                 model,
@@ -179,7 +217,50 @@ def save_notice(raw_text, fields, confidence, model, uid) -> int:
                 now_str(),
             ),
         )
-        return cur.lastrowid
+        nid = cur.lastrowid
+        _insert_materials(c, nid, items)
+        return nid
+
+
+def get_notice(nid):
+    """取一条通知，materials 已经是 list（不再需要调用方自己 json.loads）"""
+    with conn() as c:
+        row = c.execute("select * from notices where id=?", (nid,)).fetchone()
+        if not row:
+            return None
+        d = dict(row)
+        d["materials"] = _materials_of(c, nid)
+    return d
+
+
+def set_notice_materials(nid, items):
+    """整组替换某条通知的材料清单（纠错用），返回替换后的清单"""
+    items = _clean_materials(items)
+    with conn() as c:
+        _replace_materials(c, nid, items)
+    return items
+
+
+def set_notice_material(nid, idx, name):
+    """改单项：idx 从 1 开始；name 传空 = 删掉这一项，后面的序号自动前移。
+
+    逐项改的意义在于不用整体覆盖——模型只错了一条材料时，
+    用户改那一行，其它行原样不动。
+    """
+    name = (name or "").strip()
+    with conn() as c:
+        items = _materials_of(c, nid)
+        i = int(idx or 0)
+        if 1 <= i <= len(items):
+            if name:
+                items[i - 1] = name
+            else:
+                items.pop(i - 1)
+        elif name:  # 越界且非空：当追加
+            items.append(name)
+        items = _clean_materials(items)
+        _replace_materials(c, nid, items)
+    return items
 
 
 def create_task(uid, notice_id, title, due_at):
@@ -194,10 +275,12 @@ def create_task(uid, notice_id, title, due_at):
 def list_notices(limit=20):
     with conn() as c:
         rows = c.execute("select * from notices order by id desc limit ?", (limit,)).fetchall()
+        mats = _materials_map(c, [r["id"] for r in rows])
     out = []
     for r in rows:
         d = dict(r)
-        d["materials"] = json_loads(d.get("materials") or "[]")
+        # 明细表优先；迁移前的老行没有明细，回退到 JSON 兼容列
+        d["materials"] = mats.get(r["id"]) or json_loads(d.get("materials") or "[]")
         out.append(d)
     return out
 
@@ -315,19 +398,191 @@ def delete_kb(kid):
         c.execute("delete from kb where id=?", (kid,))
 
 
-def search_kb(question, limit=4):
-    """最朴素的检索：按问题的字/词重合度打分，取前几条塞进提示词。
+# 同义扩展：左边是同学可能写的词，右边是班级资料里可能用的说法。
+# 只用来「加分」，不用来决定是否命中——否则一个同义词就能把无关条目拉进来。
+SYNONYMS = {
+    "丢了": ["丢失", "遗失", "找不到", "不见了"],
+    "遗失": ["丢了", "丢失", "找不到"],
+    "补办": ["重办", "办理", "挂失", "申请补发"],
+    "请假": ["休假", "病假", "事假", "请假条"],
+    "教室": ["自习室", "空教室"],
+    "成绩单": ["成绩证明", "成绩"],
+    "四六级": ["四级", "六级", "cet"],
+    "宿舍": ["寝室", "住宿"],
+    "辅导员": ["班主任"],
+    "借用": ["申请", "审批", "使用"],
+    "材料": ["证件", "资料"],
+}
 
-    没有向量库、没有 embedding——一个班几十条 FAQ，这样最省事也够用。
+# 疑问词 / 客套词：每条问题里都有，命中它们不代表相关。
+# 比如“转专业要什么材料”里的“什么”会和“奖学金要交什么材料”撞上，
+# 去掉这类词才看得出“转专业”才是真正想查的东西。
+STOP_TOKENS = {
+    "怎么", "么办", "什么", "如何", "哪些", "哪个", "哪里", "多少", "时候",
+    "需要", "可以", "请问", "一下", "这个", "那个", "是否", "为什", "么时",
+    "我们", "咱们", "知道", "告诉", "有人",
+}
+
+
+def _bigrams(run):
+    """一个连续汉字串 → 相邻两字组成的集合（“学生证” → 学生/生证）"""
+    if len(run) <= 1:
+        return {run} if run else set()
+    return {run[i:i + 2] for i in range(len(run) - 1)}
+
+
+def _tokens(text):
+    """粗分词：中文按二元组切，英文/数字按整词。
+
+    为什么不上 jieba：多一个依赖、多一份打包体积，几十条 FAQ 用二元组已经够，
+    而且二元组天然能容忍“同学/同学们”这种多字少字的差异。
     """
-    q = set(question)
+    s = str(text or "").lower()
+    out = set()
+    buf = ""
+    for ch in s:
+        if "\u4e00" <= ch <= "\u9fff":
+            buf += ch
+            continue
+        if buf:
+            out |= _bigrams(buf)
+            buf = ""
+    if buf:
+        out |= _bigrams(buf)
+    out |= set(re.findall(r"[a-z0-9]{2,}", s))
+    return out
+
+
+def _expand(tokens, question):
+    """按 SYNONYMS 给查询补上等价说法（补出来的词只加分，不单独构成命中）"""
+    extra = set()
+    text = str(question or "")
+    for key, alts in SYNONYMS.items():
+        if key in text or key in tokens:
+            for a in alts:
+                extra |= _tokens(a)
+    return extra - tokens
+
+
+def search_kb(question, limit=4, min_score=0.3, min_hits=2):
+    """检索班级资料：二元组重合度打分 + 同义扩展，**分数不够就返回空**。
+
+    beta 要修的问题：原来是「查询字符集 ∩ 条目字符集 / 长度」，等于按
+    “出现过哪些字”排序，而且永远返回 Top-4——资料里根本没有的问题，
+    也会硬塞 4 条无关条目给模型，于是“查不到就说查不到”这句承诺落不了地。
+    现在命中不足直接返回 []，提示词里的「（空）」才真正生效。
+
+    命中规则：至少 min_hits 个非疑问词二元组出现在条目里（短问句放宽到 1 个），
+    再按 问题字段 1.0 / 答案字段 0.6 的权重算出重合率，低于 min_score 的丢弃。
+    """
+    q = (question or "").strip()
+    if not q:
+        return []
+    q_tokens = _tokens(q) - STOP_TOKENS
+    if not q_tokens:
+        return []
+    q_ext = _expand(q_tokens, q)
+    need = min(min_hits, len(q_tokens))  # “补办”这种两个字的短问句只要求 1 个命中
+    full = len(q_tokens) + len(q_ext) * 0.5  # 分母：查询的有效权重
+
     scored = []
     for item in list_kb():
-        text = item["question"] + item["answer"]
-        score = len(q & set(text)) / (len(q) + 1)
+        head = _tokens(item["question"])
+        body = _tokens(item["answer"])
+        hits = len(q_tokens & (head | body))
+        if hits < need:
+            continue
+        got = 0.0
+        for t in q_tokens:
+            got += 1.0 if t in head else (0.6 if t in body else 0.0)
+        for t in q_ext:
+            got += 0.5 if t in head else (0.3 if t in body else 0.0)
+        score = round(got / (full or 1), 4)
+        if score < min_score:
+            continue
         scored.append((score, item))
-    scored.sort(key=lambda x: x[0], reverse=True)
+
+    scored.sort(key=lambda x: (-x[0], x[1]["id"]))  # 同分按 id，结果稳定可复现
     return [item for _, item in scored[:limit]]
+
+
+# ---------------- 材料明细 ----------------
+def _clean_materials(raw):
+    """把模型给的 / 用户填的材料洗成干净的列表：去空白、去重、保序。
+
+    模型有时返回字符串（"成绩单、照片"）而不是数组，这里一并兼容。
+    """
+    if isinstance(raw, str):
+        raw = re.split(r"[、,，;；\n/]+", raw)
+    if not isinstance(raw, (list, tuple, set)):
+        return []
+    out = []
+    for x in raw:
+        s = str(x or "").strip().strip("·-—*").strip()
+        if s and s not in out:
+            out.append(s)
+    return out
+
+
+def _insert_materials(c, notice_id, items):
+    for i, name in enumerate(items, 1):
+        c.execute(
+            "insert or ignore into notice_materials(notice_id, idx, name) values(?,?,?)",
+            (notice_id, i, name),
+        )
+
+
+def _replace_materials(c, notice_id, items):
+    """明细表整组重写，并把 JSON 兼容列同步成同一份内容"""
+    c.execute("delete from notice_materials where notice_id=?", (notice_id,))
+    _insert_materials(c, notice_id, items)
+    c.execute("update notices set materials=? where id=?", (json_dumps(items), notice_id))
+
+
+def _materials_of(c, notice_id):
+    """取一条通知的材料：明细表优先，没有就回退 JSON 列（老数据）"""
+    rows = c.execute(
+        "select name from notice_materials where notice_id=? order by idx", (notice_id,)
+    ).fetchall()
+    if rows:
+        return [r["name"] for r in rows]
+    row = c.execute("select materials from notices where id=?", (notice_id,)).fetchone()
+    return json_loads(row["materials"] or "[]") if row else []
+
+
+def _materials_map(c, notice_ids):
+    """批量取材料，避免列表页 N+1 查询"""
+    if not notice_ids:
+        return {}
+    holes = ",".join("?" * len(notice_ids))
+    rows = c.execute(
+        f"select notice_id, name from notice_materials "
+        f"where notice_id in ({holes}) order by notice_id, idx",
+        list(notice_ids),
+    ).fetchall()
+    out = {}
+    for r in rows:
+        out.setdefault(r["notice_id"], []).append(r["name"])
+    return out
+
+
+def _migrate_materials(c):
+    """老库升级：materials 还躺在 notices.materials 的 JSON 列里，启动时一次性搬到明细表。
+
+    幂等：明细表里已有该项的通知会跳过，重复启动不会插重复行。
+    """
+    rows = c.execute(
+        """select n.id, n.materials from notices n
+           where n.materials is not null and n.materials <> ''
+             and not exists (select 1 from notice_materials m where m.notice_id = n.id)"""
+    ).fetchall()
+    moved = 0
+    for r in rows:
+        items = _clean_materials(json_loads(r["materials"] or "[]"))
+        if items:
+            _insert_materials(c, r["id"], items)
+            moved += len(items)
+    return moved
 
 
 # ---------------- 小工具 ----------------
