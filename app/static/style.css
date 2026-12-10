@@ -40,6 +40,7 @@ body {
 .slogan { margin: 2px 0 0; font-size: 12px; color: #9db8f0; }
 .who { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .who input[type=text] { width: 152px; }
+.who input.code { width: 112px; }   /* 邀请码：只在选班委时出现，比名字框窄一点 */
 .who select { width: 96px; }
 .whoami { font-size: 13px; color: #9db8f0; }
 

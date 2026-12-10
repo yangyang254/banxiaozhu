@@ -22,6 +22,8 @@
         <option value="student">同学</option>
         <option value="committee">班委</option>
       </select>
+      <!-- 只在选“班委”时显示；后端没配邀请码时填不填都不影响 -->
+      <input id="codeInput" type="text" class="hidden code" placeholder="班委邀请码" />
       <button id="loginBtn" class="btn">进入</button>
       <span id="whoami" class="whoami"></span>
     </div>

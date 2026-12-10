@@ -7,8 +7,10 @@ db.py —— 数据库（SQLite，零配置，一个文件就是整个数据库�
   3. 我们只有一个班几十个人用，SQLite 完全够（每秒几百次读没问题）。
 以后要换成 MySQL/PostgreSQL，只改这个文件里的连接方式即可，其它代码不动。
 """
+import hashlib
 import os
 import re
+import secrets
 import sys
 import sqlite3
 from datetime import datetime, timedelta
@@ -88,6 +90,16 @@ CREATE TABLE IF NOT EXISTS reminders (
     UNIQUE(task_id, level)                         -- 同一条待办的同一档提醒只发一次
 );
 
+-- 会话：登录成功后发一个 token，前端每次请求带在 Authorization 头里。
+-- 库里只存 sha256 摘要，不存明文 token——库文件万一被拷走，里面也没有能直接用的凭据。
+CREATE TABLE IF NOT EXISTS sessions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT NOT NULL UNIQUE,
+    user_id    INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+
 -- 班级知识库：问答用，一条一条「问题-答案」纯文本，不搞向量库
 CREATE TABLE IF NOT EXISTS kb (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -105,6 +117,8 @@ CREATE INDEX IF NOT EXISTS idx_tasks_due    ON tasks(due_at) WHERE due_at IS NOT
 CREATE INDEX IF NOT EXISTS idx_reminders_ack ON reminders(task_id, acked_at);
 -- ④ 材料明细按通知取（新表上的关联查询，不加就是全表扫）
 CREATE INDEX IF NOT EXISTS idx_mat_notice   ON notice_materials(notice_id);
+-- ⑤ 按 token 认人（每次请求都要查一次，唯一索引即查询索引）
+CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(user_id);
 """
 
 # 提醒的三档提前量（分钟）
@@ -113,6 +127,9 @@ REMIND_LEVELS = [
     (120, "提前2小时"),
     (10, "提前10分钟"),
 ]
+
+# 登录有效期：一个班几十人、设备换来换去，30 天足够长，过期就要重新输名字
+SESSION_DAYS = 30
 
 
 def conn():
@@ -136,6 +153,7 @@ def init_db():
         c.execute("pragma journal_mode=WAL")
         c.executescript(SCHEMA)
         _migrate_materials(c)
+        c.execute("delete from sessions where expires_at < ?", (now_str(),))  # 顺手清过期会话
         c.commit()  # 迁移是写入，必须显式提交：这里是裸连接，不走 with 的自动 commit
         n = c.execute("select count(*) from kb").fetchone()[0]
     finally:
@@ -174,14 +192,17 @@ def now_str():
     return datetime.now().replace(microsecond=0).isoformat()
 
 
-# ---------------- 用户 ----------------
+# ---------------- 用户与会话 ----------------
 def get_or_create_user(name: str, role: str = "student"):
+    """按名字找人，没有就建一个。
+
+    注意：这里**不再顺手改角色**。以前 `get_or_create_user(name, "student")` 会把
+    已有的班委降成同学——知道班委名字的人重新登录一次就能把人降权，这是个真洞。
+    角色变更现在只有 set_user_role 一条路，由登录接口在核对邀请码之后调用。
+    """
     with conn() as c:
         row = c.execute("select * from users where name=?", (name,)).fetchone()
         if row:
-            if role and row["role"] != role:  # 允许切换身份（演示方便）
-                c.execute("update users set role=? where id=?", (role, row["id"]))
-                row = c.execute("select * from users where id=?", (row["id"],)).fetchone()
             return dict(row)
         cur = c.execute(
             "insert into users(name, role, created_at) values(?,?,?)",
@@ -190,10 +211,65 @@ def get_or_create_user(name: str, role: str = "student"):
         return {"id": cur.lastrowid, "name": name, "role": role}
 
 
+def set_user_role(uid: int, role: str):
+    """改身份（student / committee）。只允许登录接口在核对过邀请码后调用"""
+    role = role if role in ("student", "committee") else "student"
+    with conn() as c:
+        c.execute("update users set role=? where id=?", (role, uid))
+        row = c.execute("select * from users where id=?", (uid,)).fetchone()
+    return dict(row) if row else None
+
+
 def get_user(uid: int):
     with conn() as c:
         row = c.execute("select * from users where id=?", (uid,)).fetchone()
         return dict(row) if row else None
+
+
+def _token_hash(token: str) -> str:
+    """token → 摘要。库里只存这个，泄库也拿不到能直接用的 token"""
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
+def create_session(uid: int, days: int = SESSION_DAYS):
+    """发一个 token：返回 (token明文, 过期时间)。明文只在这一次返回给前端，库里存摘要"""
+    token = secrets.token_urlsafe(32)
+    now = datetime.now().replace(microsecond=0)
+    expires_at = (now + timedelta(days=days)).isoformat()
+    with conn() as c:
+        c.execute(
+            "insert into sessions(token_hash, user_id, created_at, expires_at) values(?,?,?,?)",
+            (_token_hash(token), uid, now.isoformat(), expires_at),
+        )
+    return token, expires_at
+
+
+def user_by_token(token: str):
+    """按 token 认人。认不出 / 过期 / 被注销都返回 None，调用方统一转 401"""
+    token = (token or "").strip()
+    if not token:
+        return None
+    h = _token_hash(token)
+    with conn() as c:
+        row = c.execute(
+            """select u.id, u.name, u.role, s.expires_at
+               from sessions s join users u on u.id = s.user_id
+               where s.token_hash = ?""",
+            (h,),
+        ).fetchone()
+        if not row:
+            return None
+        # 两个时间都是同一格式的 ISO 字符串，直接按字符串比大小即可
+        if (row["expires_at"] or "") < now_str():
+            c.execute("delete from sessions where token_hash=?", (h,))
+            return None
+        return {"id": row["id"], "name": row["name"], "role": row["role"]}
+
+
+def revoke_session(token: str):
+    """退出登录：把这个 token 作废。别人拿到旧 token 也用不了了"""
+    with conn() as c:
+        return c.execute("delete from sessions where token_hash=?", (_token_hash(token),)).rowcount
 
 
 # ---------------- 通知与待办 ----------------
@@ -371,9 +447,18 @@ def pending_reminders(uid):
     return [dict(r) for r in rows]
 
 
-def ack_reminder(rid):
+def ack_reminder(rid, uid=None):
+    """标记提醒已读。传了 uid 就只允许点掉自己那条（越权时返回 0）"""
     with conn() as c:
-        c.execute("update reminders set acked_at=? where id=?", (now_str(), rid))
+        if uid is None:
+            cur = c.execute("update reminders set acked_at=? where id=?", (now_str(), rid))
+        else:
+            cur = c.execute(
+                """update reminders set acked_at=?
+                   where id=? and task_id in (select id from tasks where user_id=?)""",
+                (now_str(), rid, uid),
+            )
+        return cur.rowcount
 
 
 # ---------------- 知识库 ----------------

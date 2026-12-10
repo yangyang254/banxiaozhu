@@ -15,15 +15,27 @@
 
 const $ = (id) => document.getElementById(id);
 
-/** 统一发请求：自动带 JSON 头、自动把后端的错误信息抛出来 */
+/** 统一发请求：自动带 JSON 头、自动带登录 token、自动把后端的错误信息抛出来
+ *
+ *  token 放 localStorage：刷新页面不用重新输名字。
+ *  401 说明 token 过期或被注销，这里顺手清掉本地身份，让用户重新进入——
+ *  否则页面会一直拿着一个无效 token 空转，看起来像“点什么都没反应”。
+ */
 async function api(path, options = {}) {
-  const res = await fetch(path, {
-    headers: { 'Content-Type': 'application/json' },
-    ...options,
-  });
+  const headers = { 'Content-Type': 'application/json' };
+  const token = store.token;
+  if (token) headers.Authorization = 'Bearer ' + token;
+  const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
   const text = await res.text();
   let data = null;
   try { data = text ? JSON.parse(text) : null; } catch { data = { detail: text }; }
+  if (res.status === 401) {
+    store.token = '';
+    store.user = null;
+    currentUser = null;
+    try { renderWho(); } catch {}
+    throw new Error((data && data.detail) || '登录已过期，请重新输入名字进入');
+  }
   if (!res.ok) {
     throw new Error((data && data.detail) || `请求失败（${res.status}）`);
   }
@@ -55,6 +67,7 @@ function isSoon(iso) {
 }
 
 // 记住谁在用（刷新页面不用重新输入）
+// user 和 token 分开存：user 只是显示用的（名字/角色），token 才是真正能不能调接口的凭据
 const store = {
   get user() {
     try { return JSON.parse(localStorage.getItem('bxz_user') || 'null'); } catch { return null; }
@@ -62,6 +75,13 @@ const store = {
   set user(v) {
     if (v) localStorage.setItem('bxz_user', JSON.stringify(v));
     else localStorage.removeItem('bxz_user');
+  },
+  get token() {
+    return localStorage.getItem('bxz_token') || '';
+  },
+  set token(v) {
+    if (v) localStorage.setItem('bxz_token', v);
+    else localStorage.removeItem('bxz_token');
   },
 };
 
@@ -94,15 +114,25 @@ function clearReminderSeen() {
 async function doLogin() {
   const name = $('nameInput').value.trim();
   const role = $('roleSelect').value;
+  const codeEl = $('codeInput');
+  const code = codeEl ? codeEl.value.trim() : '';
   if (!name) { $('nameInput').focus(); return; }
   try {
-    const user = await api('/api/login', {
+    const data = await api('/api/login', {
       method: 'POST',
-      body: JSON.stringify({ name, role }),
+      body: JSON.stringify({ name, role, code }),
     });
+    store.token = data.token; // 之后的每个请求都带它
+    const user = { id: data.id, name: data.name, role: data.role };
     if (!currentUser || currentUser.id !== user.id) clearReminderSeen(); // 换人了，提醒重新计
     currentUser = user;
     store.user = user;
+    // 后端说改不了角色（邀请码没填对）时，明确告诉用户，别让人以为自己是班委
+    if (role !== user.role) {
+      alert(user.role === 'committee'
+        ? '已按班委身份进入'
+        : '班委身份需要邀请码，已按「同学」身份进入');
+    }
     renderWho();
     await loadTodos();
     await pollReminders();
@@ -123,16 +153,26 @@ function applyRole() {
   if (!isCommittee() && $('page-admin').classList.contains('active')) switchPage('parse');
 }
 
+/** 邀请码输入框只在选“班委”时出现：同学不该被一个看不懂的框拦住 */
+function syncCodeField() {
+  const box = $('codeInput');
+  const sel = $('roleSelect');
+  if (!box || !sel) return;
+  box.classList.toggle('hidden', sel.value !== 'committee');
+}
+
 function renderWho() {
   if (!currentUser) {
     $('whoami').textContent = '';
     applyRole();
+    syncCodeField();
     return;
   }
   $('whoami').textContent = `${currentUser.name}（${currentUser.role === 'committee' ? '班委' : '同学'}）`;
   $('nameInput').value = currentUser.name;
   $('roleSelect').value = currentUser.role;
   applyRole();
+  syncCodeField();
 }
 
 function requireUser() {
@@ -358,7 +398,12 @@ function toDateTimeInput(iso) {
 
 async function loadTodos() {
   if (!currentUser) return;
-  const items = await api('/api/tasks?user_id=' + currentUser.id);
+  let items;
+  try {
+    items = await api('/api/tasks?user_id=' + currentUser.id);
+  } catch (e) {
+    return; // 401 时 api() 已清掉本地身份，这里静默退出即可
+  }
   const list = $('todoList');
   list.innerHTML = '';
   const undone = items.filter((t) => t.status !== 'done');
@@ -498,7 +543,12 @@ let kbCache = [];       // 当前资料列表（点编辑时按 id 找回原文�
 let editingKbId = null; // 正在编辑哪一条；null 表示新增
 
 async function loadKb() {
-  const items = await api('/api/kb');
+  let items;
+  try {
+    items = await api('/api/kb');
+  } catch (e) {
+    return; // 401 时 api() 已经把本地身份清掉了，这里不再弹窗（切页签时会反复触发）
+  }
   kbCache = items;
   $('kbCount').textContent = items.length;
   $('kbList').innerHTML = items
@@ -633,6 +683,9 @@ function bindEvents() {
   });
   $('loginBtn').onclick = doLogin;
   $('nameInput').onkeydown = (e) => { if (e.key === 'Enter') doLogin(); };
+  if ($('roleSelect')) $('roleSelect').onchange = syncCodeField;
+  if ($('codeInput')) $('codeInput').onkeydown = (e) => { if (e.key === 'Enter') doLogin(); };
+  syncCodeField();
 
   $('parseBtn').onclick = doParse;
   $('sampleBtn').onclick = () => { $('rawText').value = SAMPLE; $('rawText').focus(); };
