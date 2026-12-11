@@ -108,6 +108,19 @@ CREATE TABLE IF NOT EXISTS kb (
     created_at TEXT NOT NULL
 );
 
+-- 纠错样本：用户把模型的某个字段改掉时记一行。
+-- 这不是日志，是**训练/调参素材**：攒够之后能看出模型最常错哪个字段、
+-- 错成什么样，也能直接算「卡片纠正率」这个指标——以前这个指标根本没有数据源。
+CREATE TABLE IF NOT EXISTS corrections (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    notice_id  INTEGER NOT NULL,
+    field      TEXT NOT NULL,                      -- title / deadline / location / materials / action
+    old_value  TEXT,                               -- 模型原来给的值（空 = 模型没抽出来）
+    new_value  TEXT,                               -- 人工改成什么（空 = 人工判定“原文里没有”）
+    user_id    INTEGER,                            -- 谁改的，便于回溯
+    created_at TEXT NOT NULL
+);
+
 -- 索引：只给真正会扫表的三个查询加，别的不加（索引也占空间、写时还要维护）
 -- ① 「我的待办」「扫描待办」都是按 user_id / status 过滤
 CREATE INDEX IF NOT EXISTS idx_tasks_user   ON tasks(user_id, status);
@@ -119,6 +132,8 @@ CREATE INDEX IF NOT EXISTS idx_reminders_ack ON reminders(task_id, acked_at);
 CREATE INDEX IF NOT EXISTS idx_mat_notice   ON notice_materials(notice_id);
 -- ⑤ 按 token 认人（每次请求都要查一次，唯一索引即查询索引）
 CREATE INDEX IF NOT EXISTS idx_sessions_uid ON sessions(user_id);
+-- ⑥ 纠错样本按通知回溯（算某条卡片改过几处）
+CREATE INDEX IF NOT EXISTS idx_corr_notice ON corrections(notice_id);
 """
 
 # 提醒的三档提前量（分钟）
@@ -337,6 +352,110 @@ def set_notice_material(nid, idx, name):
         items = _clean_materials(items)
         _replace_materials(c, nid, items)
     return items
+
+
+# ---------------- 纠错回流 ----------------
+# 用户可以改哪些字段。key 和 notices 的列名一致，方便直接拼 SQL。
+FIXABLE_FIELDS = ("title", "deadline", "location", "materials", "action")
+
+
+def _norm_field(field, value):
+    """把人工填的值洗成库里该有的形状。
+
+    空串一律当作「清空」（None）：用户把某一格删掉，意思就是「原文里没有这一项」，
+    必须真的变成空，而不是存一个空字符串——否则展示层会显示一个看不见的空值，
+    统计时也算成“有值”。
+    """
+    s = ("" if value is None else str(value)).strip()
+    if not s:
+        return None
+    if field == "deadline":
+        # 只写了日期（2026-11-09）按当天 23:59 算，和解析提示词里的默认保持一致
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+            dt = datetime.strptime(s, "%Y-%m-%d").replace(hour=23, minute=59)
+        else:
+            try:
+                dt = datetime.fromisoformat(s)
+            except ValueError:
+                raise ValueError("截止时间格式不对，写成 2026-11-09T20:30 或 11月9日20:30")
+        return dt.replace(second=0, microsecond=0).isoformat(timespec="minutes")
+    return s
+
+
+def update_notice_fields(nid, changes, uid=None):
+    """逐字段修正一条通知，并把每一处改动记进 corrections。
+
+    返回 (更新后的通知, 真正变了的字段名列表)。
+    值没变的字段既不写库也不记样本——用户点开看一眼再保存，不该被算成一次纠错，
+    否则纠错样本会被“确认动作”稀释掉，看板上那个纠正率也就没意义了。
+    """
+    notice = get_notice(nid)
+    if not notice:
+        return None, []
+    changed = []
+    now = now_str()
+    with conn() as c:
+        row = c.execute("select * from notices where id=?", (nid,)).fetchone()
+        for field, new in (changes or {}).items():
+            if field not in FIXABLE_FIELDS:
+                continue
+            if field == "materials":
+                new_items = _clean_materials(new)
+                old_items = _materials_of(c, nid)
+                if new_items == old_items:
+                    continue
+                _replace_materials(c, nid, new_items)
+                old_shown, new_shown = "、".join(old_items), "、".join(new_items)
+            else:
+                new_val = _norm_field(field, new)  # 时间格式不对会抛 ValueError，由接口转 400
+                old_val = row[field]
+                if (old_val or None) == (new_val or None):
+                    continue
+                c.execute(f"update notices set {field}=? where id=?", (new_val, nid))
+                old_shown, new_shown = old_val, new_val
+            c.execute(
+                """insert into corrections(notice_id, field, old_value, new_value, user_id, created_at)
+                   values(?,?,?,?,?,?)""",
+                (nid, field, old_shown, new_shown, uid, now),
+            )
+            changed.append(field)
+    return get_notice(nid), changed
+
+
+def correction_stats(limit=20):
+    """纠错样本汇总：给班委看「模型最常错哪」、给看板算「卡片纠正率」。
+
+    纠正率 = 被改过的通知数 / 总通知数（一条卡片改三处也只算一次“被纠正”），
+    和需求里「卡片纠正率 ≤10%」的口径对齐；按字段计数则是另一列，用来看模型短板。
+    """
+    with conn() as c:
+        total = c.execute("select count(*) from corrections").fetchone()[0]
+        notice_total = c.execute("select count(*) from notices").fetchone()[0]
+        corrected = c.execute("select count(distinct notice_id) from corrections").fetchone()[0]
+        by_field = [
+            dict(r)
+            for r in c.execute(
+                "select field, count(*) as n from corrections group by field order by n desc, field"
+            ).fetchall()
+        ]
+        recent = [
+            dict(r)
+            for r in c.execute(
+                """select c.id, c.notice_id, c.field, c.old_value, c.new_value, c.user_id, c.created_at,
+                          n.title as notice_title
+                   from corrections c left join notices n on n.id = c.notice_id
+                   order by c.id desc limit ?""",
+                (limit,),
+            ).fetchall()
+        ]
+    return {
+        "total": total,
+        "notices_total": notice_total,
+        "notices_corrected": corrected,
+        "rate": round(corrected / notice_total, 4) if notice_total else 0.0,
+        "by_field": by_field,
+        "recent": recent,
+    }
 
 
 def create_task(uid, notice_id, title, due_at):

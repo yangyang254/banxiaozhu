@@ -89,6 +89,9 @@ let currentUser = store.user; // 刷新页面后从 localStorage 恢复，不用
 let lastResult = null; // 最近一次解析结果，供“去待办”等按钮用
 let lastRawText = ''; // 这张卡片对应的原文，行内修正后要重绘黄色出处
 
+// 字段 key → 中文名（纠错统计、提示文案都要显示中文）
+const FIELD_CN = { title: '事项', deadline: '截止时间', location: '地点', materials: '所需材料', action: '要做的事' };
+
 /* 已经弹过的提醒 id。
    气泡 15 秒后只是“视觉上”消失，服务端仍然是未读，30 秒轮询会把它再下发一遍——
    用户不点 ✕ 就会被每 30 秒骚扰一次（beta 修的就是这个）。
@@ -319,26 +322,64 @@ function startEditField(i) {
   };
 }
 
-/** 保存一处人工修正：字段置信度视为 1.0（人说了算），并同步到“加入待办”的建议值 */
-function saveFieldEdit(i, raw) {
-  const f = lastResult.fields[i];
+/** 保存一处人工修正：**先落库，再以服务端返回的值为准**。
+ *
+ *  为什么要落库：改完只在前端生效的话，「加入我的待办」用的是人改过的值，
+ *  通知台账里却还是模型的错值，纠错样本也无从积累——这条断头路就是 beta 要接上的。
+ *  PUT /api/notices/{id}/fields 会顺手记一条纠错样本（值没变则不记）。
+ */
+async function saveFieldEdit(i, raw) {
+  const f = lastResult && lastResult.fields[i];
+  if (!f) return;
   const val = String(raw == null ? '' : raw).trim();
-  f.value = val || null;
-  f.confidence = val ? 1 : 0;
-  f.need_confirm = !val;
-  f.edited = true;
-  f.evidence = val ? (f.evidence || null) : null; // 清空字段时，出处也一起作废
-
-  if (val && f.key === 'title') lastResult.suggest.title = val;
-  if (f.key === 'deadline') lastResult.suggest.due_at = val ? normalizeDue(val) : null;
-
-  lastResult.edited_count = (lastResult.edited_count || 0) + 1;
   const hint = $('editHint');
-  hint.textContent = `已人工修正 ${lastResult.edited_count} 处，修正后的值会直接用于「加入我的待办」`;
   hint.classList.remove('hidden');
 
-  renderFields();
-  recalcOverall();
+  // 截止时间先归一化成 ISO：库里存的是 2026-11-09T20:30，直接存“11月9日20:30”后端会拒
+  let toStore = val || null;
+  if (f.key === 'deadline' && val) {
+    toStore = normalizeDue(val);
+    if (!toStore) {
+      hint.className = 'foot err';
+      hint.textContent = '这个时间看不懂，写成「11月9日20:30」或「2026-11-09T20:30」再保存';
+      return;
+    }
+  }
+
+  hint.className = 'foot';
+  hint.textContent = '正在保存这处修正……';
+  try {
+    const r = await api(`/api/notices/${lastResult.notice_id}/fields`, {
+      method: 'PUT',
+      body: JSON.stringify({ fields: { [f.key]: toStore } }),
+    });
+    applyServerNotice(r.notice || {});
+    f.confidence = f.value ? 1 : 0; // 人改过就算 100% 可信：模型错了，人说了算
+    f.need_confirm = !f.value;
+    f.edited = true;
+    if (!f.value) f.evidence = null; // 清空字段时出处也一起作废
+    if (f.key === 'title' && f.value) lastResult.suggest.title = f.value;
+    if (f.key === 'deadline') lastResult.suggest.due_at = f.value || null;
+
+    lastResult.edited_count = (lastResult.edited_count || 0) + 1;
+    hint.textContent = `已修正 ${lastResult.edited_count} 处，改动已回流数据库（纠错样本 +1）`;
+    renderFields();
+    recalcOverall();
+  } catch (e) {
+    // 没存上就不改显示：宁可让人知道“没保存”，也不要给出一个假的成功状态
+    hint.className = 'foot err';
+    hint.textContent = '这处修正没保存：' + e.message;
+    renderFields();
+  }
+}
+
+/** 用服务端返回的通知覆盖字段显示值（时间被归一化、材料被去重，以库里为准） */
+function applyServerNotice(n) {
+  lastResult.fields.forEach((x) => {
+    let v = n[x.key];
+    if (x.key === 'materials') v = (n.materials && n.materials.length) ? n.materials.join('、') : null;
+    x.value = (v === undefined || v === null || v === '') ? null : String(v);
+  });
 }
 
 /** 把“11月8日18:00”这类写法尽量转成 2026-11-08T18:00，转不出来就返回 null */
@@ -523,13 +564,20 @@ async function doAsk() {
   const btn = $('askBtn');
   btn.disabled = true;
   $('answerBox').classList.remove('hidden');
+  $('answerBox').classList.remove('degraded');
   $('answerBox').textContent = '正在查班级资料……';
+  $('sourceBox').textContent = '';
   try {
     const data = await api('/api/ask', { method: 'POST', body: JSON.stringify({ question: q }) });
     $('answerBox').textContent = data.answer;
-    $('sourceBox').innerHTML = data.sources && data.sources.length
+    // 降级回答换成橙色警示样式：它不是模型结论，只是资料原文
+    $('answerBox').classList.toggle('degraded', !!data.degraded);
+    let foot = data.sources && data.sources.length
       ? '依据：' + data.sources.map((s) => `<b>${esc(s.question)}</b>`).join('、')
       : '依据：班级资料里没有匹配条目';
+    if (data.degraded) foot = '以上为班级资料原文，<b>不是模型生成的回答</b>　｜　' + foot;
+    else if (data.has_basis === false) foot += '　（模型这次没标依据，建议对照资料核对）';
+    $('sourceBox').innerHTML = foot;
   } catch (e) {
     $('answerBox').textContent = '出错了：' + e.message;
   } finally {
@@ -541,6 +589,25 @@ async function doAsk() {
 
 let kbCache = [];       // 当前资料列表（点编辑时按 id 找回原文）
 let editingKbId = null; // 正在编辑哪一条；null 表示新增
+
+/** 纠错样本汇总：让“回流”这件事看得见（班委页签顶部一行字） */
+async function loadFixStats() {
+  const el = $('fixStats');
+  if (!el || !isCommittee()) return;
+  try {
+    const s = await api('/api/corrections/summary?limit=5');
+    if (!s || !s.total) {
+      el.textContent = '纠错样本：还没有人改过卡片。同学在解析结果里点「改」就会自动记一条。';
+      return;
+    }
+    const byField = (s.by_field || []).map((x) => `${FIELD_CN[x.field] || x.field} ${x.n} 处`).join('、');
+    el.textContent =
+      `纠错样本：共 ${s.total} 处，覆盖 ${s.notices_corrected} / ${s.notices_total} 条通知`
+      + `（卡片纠正率 ${Math.round((s.rate || 0) * 100)}%）　｜　最常改：${byField || '—'}`;
+  } catch (e) {
+    el.textContent = ''; // 拉不到就不显示，别在页面上留一行报错
+  }
+}
 
 async function loadKb() {
   let items;
@@ -674,7 +741,7 @@ function switchPage(name) {
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.page === name));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('active', p.id === 'page-' + name));
   if (name === 'todo') loadTodos();
-  if (name === 'admin') loadKb();
+  if (name === 'admin') { loadKb(); loadFixStats(); }
 }
 
 function bindEvents() {

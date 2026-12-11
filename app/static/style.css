@@ -167,6 +167,7 @@ pre#rawEcho {
 }
 pre#rawEcho mark { background: #ffe9a8; padding: 1px 2px; border-radius: 3px; }
 .foot { margin: 10px 0 0; font-size: 12px; color: #97a1b2; }
+.foot.err { color: #e5484d; }
 
 /* ---------- 待办 ---------- */
 .todo-list { list-style: none; padding: 0; margin: 0; }
@@ -212,6 +213,12 @@ pre#rawEcho mark { background: #ffe9a8; padding: 1px 2px; border-radius: 3px; }
 .answer {
   margin-top: 16px; padding: 14px 16px; background: #f7faff; border-left: 4px solid var(--blue);
   border-radius: 10px; white-space: pre-wrap; font-size: 14.5px;
+}
+
+/* 降级回答：模型不可用、下面只是资料原文。换暖色 + 虚线边，
+   和“模型给的回答”在视觉上区分开——它不该被当成结论。 */
+.answer.degraded {
+  background: #fff8ef; border-left-color: #e08a20; border-left-style: dashed;
 }
 .sources { margin-top: 10px; font-size: 12.5px; color: var(--grey); }
 .sources b { color: var(--ink); }

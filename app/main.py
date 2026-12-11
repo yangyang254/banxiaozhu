@@ -23,7 +23,7 @@ from datetime import datetime
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import db
 import llm
@@ -98,6 +98,17 @@ class TaskUpdate(BaseModel):
 class KbUpdate(BaseModel):
     question: str
     answer: str
+
+
+class NoticeFixIn(BaseModel):
+    """人工修正一条通知的若干字段。
+
+    fields 的 key 只能是 db.FIXABLE_FIELDS 里的那几个；值传 null / 空串 = 清空该字段
+    （表示「原文里确实没有这一项」）。未知 key 会被忽略而不是报错——前端将来加字段时
+    老后端不至于直接把请求打回来。
+    """
+    fields: dict = Field(default_factory=dict)
+    user_id: int | None = None
 
 
 def _clean_due(value):
@@ -277,6 +288,47 @@ def notices(limit: int = 20, user: dict = Depends(current_user)):
     return db.list_notices(limit)
 
 
+@app.put("/api/notices/{notice_id}/fields")
+def notice_fix(notice_id: int, body: NoticeFixIn, user: dict = Depends(current_user)):
+    """逐字段修正一张卡片：改完立刻落库，并把「模型值 → 人工值」记成一条纠错样本。
+
+    权限：谁解析的谁改；班委可以改班级里的任意一条。
+    没变的字段不写库、不记样本——避免“点开看一眼再保存”被当成纠错，把样本稀释掉。
+    """
+    _check_owner(user, body.user_id)
+    notice = db.get_notice(notice_id)
+    if not notice:
+        raise HTTPException(404, "这条通知不存在")
+    if int(notice["created_by"] or 0) != int(user["id"]) and user["role"] != "committee":
+        raise HTTPException(403, "只能修正自己解析的通知（班委可以修正班级里的任意一条）")
+    try:
+        updated, changed = db.update_notice_fields(notice_id, body.fields, user["id"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {
+        "ok": True,
+        "notice_id": notice_id,
+        "changed": changed,
+        "notice": {
+            "title": updated["title"],
+            "deadline": updated["deadline"],
+            "location": updated["location"],
+            "action": updated["action"],
+            "materials": updated["materials"],
+        },
+    }
+
+
+@app.get("/api/corrections/summary")
+def corrections_summary(limit: int = 20, user: dict = Depends(committee_only)):
+    """纠错样本汇总：模型最常错哪个字段、卡片纠正率现在多少。
+
+    这是「看板缺数据源」那个问题的第一步——纠正率终于有真实分母了，
+    不再是 PPT 上写死的 0。
+    """
+    return db.correction_stats(limit)
+
+
 @app.get("/api/tasks")
 def tasks(user_id: int | None = None, user: dict = Depends(current_user)):
     """我的待办。user_id 还能传，但必须等于 token 里的人"""
@@ -334,6 +386,26 @@ def reminder_ack(rid: int, user: dict = Depends(current_user)):
     return {"ok": True}
 
 
+def _degraded_answer(err, hits) -> str:
+    """模型挂了时的回答：**先把“这不是模型说的”讲清楚**，再给资料原文。
+
+    beta 要修的问题：原来只写一句“模型暂时不可用”，下面直接跟资料原文，
+    看起来还是像回答；而需求里「回答必须带依据」的口径又要求每条回答有出处——
+    降级路径既没有依据、又长得像回答，两头都不成立。
+    现在开头就标明这是资料原文、不是回答，宁可少说一句，也不让人误以为是模型结论。
+    """
+    if not hits:
+        return (
+            f"⚠️ 模型暂时不可用（{err}），班级资料里也没有检索到相关条目。\n"
+            "这条建议直接问辅导员或班委，别等模型恢复。"
+        )
+    body = "\n".join(f"· {h['question']}\n  {h['answer']}" for h in hits)
+    return (
+        f"⚠️ 模型暂时不可用（{err}）。\n"
+        "下面**不是模型给出的回答**，是班级资料原文，请自己核对后使用：\n\n" + body
+    )
+
+
 @app.post("/api/ask")
 def ask(body: AskIn, user: dict = Depends(current_user)):
     """核心接口二：班级问答。先检索知识库，再让模型组织语言"""
@@ -344,10 +416,10 @@ def ask(body: AskIn, user: dict = Depends(current_user)):
     try:
         answer = llm.answer_question(q, hits)
     except llm.LLMError as e:
-        return {"answer": f"模型暂时不可用（{e}）。下面是班级资料原文，供你参考：\n" +
-                          "\n".join(f"· {h['question']}：{h['answer']}" for h in hits),
-                "sources": hits}
-    return {"answer": answer, "sources": hits}
+        return {"answer": _degraded_answer(e, hits), "sources": hits, "degraded": True, "has_basis": False}
+    # 提示词要求结尾标“（依据：班级资料第 N 条）”，但模型偶尔不听话。
+    # 这里只如实回报，不替它编一条依据——把“有没有依据”变成前端能显示的事实。
+    return {"answer": answer, "sources": hits, "degraded": False, "has_basis": "依据" in answer}
 
 
 @app.get("/api/kb")
