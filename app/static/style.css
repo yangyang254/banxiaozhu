@@ -233,6 +233,18 @@ pre#rawEcho mark { background: #ffe9a8; padding: 1px 2px; border-radius: 3px; }
 .kb-list .q { font-weight: 700; }
 .kb-list .a { color: var(--grey); font-size: 13px; }
 
+/* ---------- 截图识别提示 ---------- */
+/* 识别结果不弹窗，只在输入框下面留一条“需要你看一眼”的提示：
+   弹窗会打断“截图→核对→解析”这个连续动作，而这条提示本来就是为了让人停下来核对 */
+.ocr-panel {
+  margin-top: 10px; padding: 10px 12px; border-radius: 8px;
+  background: #f4f7ff; border-left: 3px solid var(--blue);
+}
+.ocr-msg { margin: 0; font-size: 13px; color: var(--ink); line-height: 1.6; }
+.ocr-msg.err { color: #e5484d; }
+/* 失败时整块换成淡红底：只用文字变红，在浅蓝底上不够显眼 */
+.ocr-panel.err { background: #fff5f5; border-left-color: #e5484d; }
+
 /* ---------- 提醒气泡 ---------- */
 .toasts {
   position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column;

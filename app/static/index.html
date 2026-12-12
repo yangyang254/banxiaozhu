@@ -43,13 +43,23 @@
       <div class="grid2">
         <div class="card">
           <h2>把通知贴进来</h2>
-          <p class="hint">班级群里复制的文字、临时通知，直接粘。点“载入示例”看效果。</p>
+          <p class="hint">群里复制的文字直接粘。也可以<b>截图后直接 Ctrl+V</b>，或选一张图识别。点“载入示例”看效果。</p>
           <textarea id="rawText" rows="12"
-            placeholder="例：@全体成员 请于11月10日18:00前，到实验楼A302交学生证复印件1份、一寸照片1张，逾期不候。"></textarea>
+            placeholder="例：@全体成员 请于11月10日18:00前，到实验楼A302交学生证复印件1份、一寸照片1张，逾期不候。（也可以在这里直接粘贴截图）"></textarea>
           <div class="row">
             <button id="parseBtn" class="btn primary">解析成卡片</button>
             <button id="sampleBtn" class="btn ghost">载入示例</button>
+            <button id="pickImgBtn" class="btn ghost" title="选一张通知截图，识别成文字填进输入框">📷 传截图</button>
+            <!-- 隐藏的文件选择器：由上面的按钮触发。accept 与后端支持的四种格式一致 -->
+            <input id="imgFile" type="file" class="hidden"
+                   accept="image/png,image/jpeg,image/webp,image/gif" />
             <span id="parseState" class="state"></span>
+          </div>
+
+          <!-- 识图状态：识别成功时提示“已填进输入框、核对后再解析”，失败时显示原因。
+               刻意不做成弹窗——它是一条“需要你看一眼”的提示，不该打断操作。 -->
+          <div id="ocrPanel" class="ocr-panel hidden">
+            <p id="ocrMsg" class="ocr-msg"></p>
           </div>
         </div>
 
@@ -57,8 +67,8 @@
           <h2>解析结果</h2>
           <div id="resultEmpty" class="empty">左边贴一条通知，这里会出现结构化卡片。</div>
 
-          <!-- 解析中：骨架屏。模型通常要 3–5 秒才回，先占住版面，
-               避免用户（和发布会台下的观众）盯着空白猜是不是卡死了 -->
+          <!-- 解析中：骨架屏。模型通常要 5–10 秒才回（截图链路含识图，实测约 8 秒），
+               先占住版面，避免用户（和发布会台下的观众）盯着空白猜是不是卡死了 -->
           <div id="resultSkeleton" class="sk-wrap hidden">
             <div class="sk sk-bar"></div>
             <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
@@ -66,7 +76,7 @@
             <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
             <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
             <div class="sk-row"><i class="sk sk-name"></i><i class="sk sk-val"></i><i class="sk sk-ev"></i></div>
-            <p class="sk-tip">模型正在读这条通知，通常 3–5 秒</p>
+            <p class="sk-tip">模型正在读这条通知，通常 5–10 秒</p>
           </div>
 
           <div id="resultBox" class="hidden">

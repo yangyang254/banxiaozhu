@@ -22,7 +22,10 @@ const $ = (id) => document.getElementById(id);
  *  否则页面会一直拿着一个无效 token 空转，看起来像“点什么都没反应”。
  */
 async function api(path, options = {}) {
-  const headers = { 'Content-Type': 'application/json' };
+  // 传文件（截图）时不能用 JSON 头：multipart 的 boundary 必须让浏览器自己生成，
+  // 手写 Content-Type 会把 boundary 冲掉，后端就解析不出文件了。
+  const isForm = typeof FormData !== 'undefined' && options.body instanceof FormData;
+  const headers = isForm ? {} : { 'Content-Type': 'application/json' };
   const token = store.token;
   if (token) headers.Authorization = 'Bearer ' + token;
   const res = await fetch(path, { ...options, headers: { ...headers, ...(options.headers || {}) } });
@@ -204,6 +207,129 @@ function showSkeleton() {
 
 function hideSkeleton() {
   $('resultSkeleton').classList.add('hidden');
+}
+
+// ---------- 截图识别（先识文、再解析，两步走） ----------
+//
+// 为什么是两步而不是一步出卡片：
+//   出处校验的基准是「识别出来的文字」。如果模型把 11月4日 读成 11月14日，
+//   文字和字段是自洽的，后台校验发现不了——这是这条链路唯一挡不住的错。
+//   让人扫一眼原文、能改错字，是唯一的补救办法。
+//   顺带的好处：传截图和手动粘贴汇成同一条路（都填进同一个输入框），
+//   用户改完点「解析成卡片」，后面的行为完全一致，不用维护两套解析逻辑。
+
+const MAX_IMG_MB = 5; // 与后端 main.MAX_IMAGE_BYTES 保持一致，改一处要改两处
+
+/** 显示识图状态。传进来的必须是**已经转义过**的 HTML（成功提示里会带 <b>） */
+function setOcrMsg(safeHtml, cls) {
+  const panel = $('ocrPanel');
+  const el = $('ocrMsg');
+  if (!panel || !el) return;
+  panel.classList.remove('hidden');
+  // 底色也跟着状态走（失败时整块淡红）。不用 CSS :has()，老一点的浏览器还不支持
+  panel.className = 'ocr-panel' + (cls ? ' ' + cls : '');
+  el.className = 'ocr-msg' + (cls ? ' ' + cls : '');
+  el.innerHTML = safeHtml;
+}
+
+/** 从粘贴/拖拽事件里捞出图片文件；没有图片返回 null（纯文字粘贴要放行给浏览器） */
+function imageFromEvent(e) {
+  const items = (e.clipboardData && e.clipboardData.items) || [];
+  for (const it of items) {
+    if (it.type && it.type.indexOf('image/') === 0 && it.getAsFile) {
+      const f = it.getAsFile();
+      if (f) return f;
+    }
+  }
+  const files = (e.dataTransfer && e.dataTransfer.files) || [];
+  for (const f of files) {
+    if (f.type && f.type.indexOf('image/') === 0) return f;
+  }
+  return null;
+}
+
+async function doOcr(file) {
+  if (!file || !requireUser()) return;
+
+  // 前置校验放前端：大图传上去再被 413 打回来，用户白等一次往返
+  if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type || '')) {
+    const isHeic = /heic|heif/i.test(file.type || '') || /\.(heic|heif)$/i.test(file.name || '');
+    setOcrMsg(isHeic
+      ? 'iPhone 的 HEIC 格式识别不了，请先在相册里转成 JPG，或者直接截图后再传。'
+      : `只认 PNG / JPG / WebP / GIF 四种图片（这张是 ${esc(file.type || '未知格式')}）。`, 'err');
+    return;
+  }
+  if (file.size > MAX_IMG_MB * 1024 * 1024) {
+    setOcrMsg(`这张图 ${(file.size / 1024 / 1024).toFixed(1)} MB，超过 ${MAX_IMG_MB} MB 上限，`
+      + '请压缩一下，或者只截通知那一块。', 'err');
+    return;
+  }
+
+  const btn = $('pickImgBtn');
+  const state = $('parseState');
+  btn.disabled = true;
+  state.textContent = '正在识别图片……';
+  state.className = 'state';
+  setOcrMsg('正在识别图片里的文字，通常 2–5 秒……');
+
+  const fd = new FormData();
+  fd.append('file', file, file.name || 'screenshot.png');
+  fd.append('ocr_only', 'true'); // 只要文字，先不解析：等用户核对完再走 /api/parse
+
+  try {
+    const data = await api('/api/parse-image', { method: 'POST', body: fd });
+    if (data.degraded) {
+      // 识别失败 / 图里没字：不动输入框里已有的内容，只把原因说清楚
+      setOcrMsg(esc(data.message || '识别失败，请直接粘贴文字。'), 'err');
+      state.textContent = '识别没成功，可以手动粘贴';
+      state.className = 'state err';
+      return;
+    }
+    // 填进输入框、光标跟到末尾，而不是直接弹卡片——要让人能改错字
+    $('rawText').value = data.ocr_text;
+    $('rawText').focus();
+    $('rawText').scrollTop = $('rawText').scrollHeight;
+    setOcrMsg(`已识别 <b>${data.chars || data.ocr_text.length}</b> 字，填进上面的输入框了。`
+      + '请核对日期、地点和材料名，改完点「解析成卡片」。', 'ok');
+    state.textContent = '识别完成，核对后点「解析成卡片」';
+    state.className = 'state ok';
+  } catch (e) {
+    setOcrMsg('识别失败：' + esc(e.message), 'err');
+    state.textContent = '识别失败';
+    state.className = 'state err';
+  } finally {
+    btn.disabled = false;
+    $('imgFile').value = ''; // 清空，否则再选同一张图不会触发 change
+  }
+}
+
+/** 三个入口：点按钮选文件、在输入框里 Ctrl+V、把图拖进输入框 */
+function bindImageInput() {
+  const ta = $('rawText');
+  const fileEl = $('imgFile');
+  if (!ta || !fileEl) return;
+
+  $('pickImgBtn').onclick = () => {
+    if (!requireUser()) return;
+    fileEl.click();
+  };
+  fileEl.onchange = () => doOcr(fileEl.files && fileEl.files[0]);
+
+  // 微信里截完图直接 Ctrl+V：最顺手的一条路，也是演示最出彩的一个动作
+  ta.addEventListener('paste', (e) => {
+    const img = imageFromEvent(e);
+    if (!img) return; // 纯文字：放行，让浏览器照常粘进去
+    e.preventDefault(); // 有图时不要再把一坨二进制插进输入框
+    doOcr(img);
+  });
+
+  ta.addEventListener('dragover', (e) => e.preventDefault());
+  ta.addEventListener('drop', (e) => {
+    const img = imageFromEvent(e);
+    if (!img) return;
+    e.preventDefault();
+    doOcr(img);
+  });
 }
 
 async function doParse() {
@@ -756,6 +882,7 @@ function bindEvents() {
 
   $('parseBtn').onclick = doParse;
   $('sampleBtn').onclick = () => { $('rawText').value = SAMPLE; $('rawText').focus(); };
+  bindImageInput();
   $('gotoTodoBtn').onclick = () => switchPage('todo');
   $('addTaskBtn').onclick = addTaskFromResult;
 

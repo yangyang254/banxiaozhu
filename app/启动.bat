@@ -28,7 +28,7 @@ goto CHECKDEPS
 
 :CHECKDEPS
 echo [2/3] ¼ì²éÒÀÀµ ...
-".venv\Scripts\python.exe" -c "import fastapi, uvicorn, httpx" >nul 2>nul
+".venv\Scripts\python.exe" -c "import fastapi, uvicorn, httpx, multipart" >nul 2>nul
 if errorlevel 1 goto INSTALL
 goto RUN
 
