@@ -6,6 +6,7 @@ llm.py —— 调 DeepSeek 接口的唯一出口
   2. 出问题只有一处要查；
   3. 提示词在 prompts.py，本文件只管“怎么发请求、怎么解析返回值”。
 """
+import base64
 import json
 import os
 import re
@@ -18,7 +19,9 @@ import prompts
 # key 从环境变量读，绝不写死在代码里（写死会被提交到 git 里泄露）
 API_KEY = os.getenv("DEEPSEEK_API_KEY", "")
 BASE_URL = os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com").rstrip("/")
-MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
+# deepseek-chat 已于 2026-07-24 从官方模型列表下线；deepseek-flash 是现在的默认模型，
+# 并且原生支持图片输入，所以识图和解析可以共用一个模型。
+MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
 
 TIMEOUT = 60  # 秒。模型有时慢，给足时间
 
@@ -63,6 +66,110 @@ def chat(messages, json_mode=False, temperature=0.2) -> str:
         return data["choices"][0]["message"]["content"]
     except (KeyError, IndexError) as e:
         raise LLMError(f"接口返回格式异常：{str(data)[:200]}") from e
+
+
+# ============ 截图识文（多模态）============
+# 单独一组配置，是为了「识图模型」和「解析模型」可以不是同一个：
+#   · 现在 DeepSeek 的 deepseek-flash 本身就能看图，所以默认全跟主配置走；
+#   · 哪天要换通义 VL / GLM-4V，只改 .env 里的这三行，代码一行不动。
+# 只配 DEEPSEEK_API_KEY 也能用：下面三项都是“没填就退回主配置”。
+VISION_MODEL = os.getenv("DEEPSEEK_VISION_MODEL", "") or MODEL
+VISION_BASE_URL = (os.getenv("DEEPSEEK_VISION_BASE_URL", "") or BASE_URL).rstrip("/")
+VISION_API_KEY = os.getenv("DEEPSEEK_VISION_API_KEY", "") or API_KEY
+VISION_TIMEOUT = 60  # 识图比纯文本慢，单独给一个超时（超时就降级，不拖死前端）
+
+# 支持的图片格式：与 DeepSeek 视觉接口一致（JPEG / PNG / GIF / WebP）。
+# 注意是**按文件内容判断**，不看文件名、也不信浏览器报的 Content-Type——
+# 用户把 .png 改名成 .jpg 是很常见的事，信声明就会构造出一个模型认不出的 data URL。
+_MAGIC = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+)
+
+
+def sniff_image_mime(data: bytes) -> str | None:
+    """从文件头认出图片类型。认不出返回 None
+
+    额外认出 HEIC（iPhone 相册默认格式）：它不是“认不出”，
+    而是“认得出但模型不收”，调用方可以因此给出一句更有用的提示。
+    """
+    if not data or len(data) < 12:
+        return None
+    for magic, mime in _MAGIC:
+        if data.startswith(magic):
+            return mime
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:8] == b"ftyp" and data[8:12] in (b"heic", b"heix", b"heim", b"heis", b"mif1"):
+        return "image/heic"
+    return None
+
+
+def image_to_text(image: bytes, mime: str) -> str:
+    """截图 → 纯文本。失败抛 LLMError，由接口层决定怎么降级
+
+    为什么返回“文字”而不是“字段”：
+      字段要过出处校验，而校验的基准就是原文。先落一层文字，
+      识图和手打就变成同一条路，模型看错字也能被后面的校验挡住。
+    """
+    if not VISION_API_KEY:
+        raise LLMError("没配置视觉模型的 Key（DEEPSEEK_API_KEY 或 DEEPSEEK_VISION_API_KEY）")
+
+    b64 = base64.b64encode(image).decode("ascii")
+    body = {
+        "model": VISION_MODEL,
+        "messages": [
+            {"role": "system", "content": prompts.OCR_SYSTEM},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompts.build_ocr_user()},
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{b64}",
+                            # 截图里的字本来就小，缩到 512 会糊成一片，必须用原图
+                            "detail": "high",
+                        },
+                    },
+                ],
+            },
+        ],
+        "temperature": 0,  # 转写要稳定，不要“发挥”
+        "stream": False,
+    }
+
+    try:
+        with httpx.Client(timeout=httpx.Timeout(VISION_TIMEOUT, connect=10)) as client:
+            r = client.post(
+                f"{VISION_BASE_URL}/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {VISION_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json=body,
+            )
+    except httpx.TimeoutException as e:
+        raise LLMError(f"识图超时（{VISION_TIMEOUT} 秒）") from e
+    except httpx.HTTPError as e:
+        raise LLMError(f"识图网络请求失败：{e}") from e
+
+    if r.status_code != 200:
+        # 400 最常见的原因是“这个模型不收图片”。把它翻译成人能看懂的话，
+        # 否则演示时台上只会看到一串 JSON。
+        snippet = r.text[:200]
+        if r.status_code == 400 and ("image" in snippet.lower() or "modal" in snippet.lower()):
+            raise LLMError(f"当前模型（{VISION_MODEL}）不支持图片输入，请改用 deepseek-flash")
+        raise LLMError(f"识图接口返回 {r.status_code}：{snippet}")
+
+    data = r.json()
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError) as e:
+        raise LLMError(f"识图接口返回格式异常：{str(data)[:200]}") from e
+    return (content or "").strip()
 
 
 # ============ 通知解析 ============

@@ -1,3 +1,5 @@
 fastapi==0.115.6
 uvicorn==0.34.0
 httpx==0.28.1
+# FastAPI 收 multipart/form-data（截图上传）必需；缺了它 /api/parse-image 启动时就报错
+python-multipart==0.0.20

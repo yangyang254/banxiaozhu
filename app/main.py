@@ -20,7 +20,7 @@ import os
 import sys
 from datetime import datetime
 
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -218,14 +218,20 @@ def logout(authorization: str | None = Header(default=None)):
     return {"ok": True, "revoked": db.revoke_session(_bearer(authorization))}
 
 
-@app.post("/api/parse")
-def parse_notice(body: ParseIn, user: dict = Depends(current_user)):
-    """核心接口一：通知原文 → 结构化卡片（要登录，卡片的 created_by 用 token 里的人）"""
-    _check_owner(user, body.user_id)
-    text = (body.text or "").strip()
-    if len(text) < 4:
-        raise HTTPException(400, "通知太短了，至少贴一句话进来")
+# 图片上传上限：5 MB 装得下任何一张手机截图（实际一般 200 KB ~ 2 MB）。
+# 两个作用：① 不把几十 MB 的原图读进内存；② base64 会膨胀到 4/3，5 MB 编码后约 6.7 MB，
+# 离接口 48 MiB 的请求体上限还差得远，留足余量给提示词和其它字段。
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_IMAGE_MB = MAX_IMAGE_BYTES // 1024 // 1024
 
+
+def _parse_and_save(text: str, user: dict) -> dict:
+    """一段通知原文 → 结构化卡片，并落库。文字入口和图片入口共用这一段。
+
+    为什么抽成函数：截图识别出来的文字必须走和手动粘贴**完全同一条**链路。
+    两套代码各写一遍，迟早会出现“粘贴的会校验出处、截图的不会”这种差异，
+    而这种差异在演示里表现为“同一个通知，两种结果”，最难解释。
+    """
     now = datetime.now()
     try:
         result = llm.parse_notice(text, now.strftime("%Y-%m-%d"), WEEKDAY_CN[now.weekday()])
@@ -280,6 +286,87 @@ def parse_notice(body: ParseIn, user: dict = Depends(current_user)):
         "model": result["model"],
         "fields": rows,
     }
+
+
+@app.post("/api/parse")
+def parse_notice(body: ParseIn, user: dict = Depends(current_user)):
+    """核心接口一：通知原文 → 结构化卡片（要登录，卡片的 created_by 用 token 里的人）"""
+    _check_owner(user, body.user_id)
+    text = (body.text or "").strip()
+    if len(text) < 4:
+        raise HTTPException(400, "通知太短了，至少贴一句话进来")
+    return _parse_and_save(text, user)
+
+
+@app.post("/api/parse-image")
+async def parse_image(
+    file: UploadFile = File(...),
+    ocr_only: bool = Form(False),
+    user: dict = Depends(current_user),
+):
+    """核心接口一的图片入口：截图 → 文字 → 同一套解析。
+
+    为什么中间要落一层“文字”而不是让模型直接吐字段：
+      解析的全部价值在出处校验——字段必须能在原文里逐字核到。直接出字段就没有
+      “原文”可比，校验等于被拆掉；而且识错一个字，用户连错在哪都看不见。
+      转过一次文字，既保住了校验，也让用户能看懂“机器到底读到了什么”。
+
+    降级策略（这是清单里标的熔断点，所以每一步都得有退路）：
+      · 太大 / 格式不认 → 413 / 415，前端立刻提示，不浪费一次模型调用
+      · 识图失败 / 超时 → HTTP 200 + degraded=true + 一句人话，
+        前端把提示显示出来、让用户直接粘贴文字，流程照走不误
+      · 认出的文字不足 4 字（图里只有表情）→ 同样按降级处理
+
+    为什么降级用 200 而不是 5xx：/api/ask 的降级也是 200 + degraded，
+    前端只需要判断一个布尔量，不用为“我没崩但你得手动补一下”写错误分支。
+    """
+    # 不需要 _check_owner：这个入口不接收 user_id，卡片归属一律取 token 里的人
+
+    # 多读 1 字节：够判断是不是超限，又不会把超大文件整个吃进内存
+    data = await file.read(MAX_IMAGE_BYTES + 1)
+    if not data:
+        raise HTTPException(400, "这张图片是空的，换一张试试")
+    if len(data) > MAX_IMAGE_BYTES:
+        raise HTTPException(413, f"图片超过 {MAX_IMAGE_MB} MB，请先压缩或只截通知那一块")
+
+    # 按文件内容判断格式：用户把 png 改名成 jpg 很常见，信扩展名会做出模型认不出的请求
+    mime = llm.sniff_image_mime(data)
+    if mime == "image/heic":
+        raise HTTPException(415, "iPhone 的 HEIC 格式模型不认，请先在相册里转成 JPG 再传")
+    if mime is None:
+        raise HTTPException(415, "只认 PNG / JPG / WebP / GIF 四种图片，请截图后直接粘贴")
+
+    try:
+        # 这里自己再 strip 一次，不依赖被调函数“已经处理过”：
+        # 下面要靠长度判断“图里到底有没有字”，前后空白会让空结果蒙混过关
+        text = (llm.image_to_text(data, mime) or "").strip()
+    except llm.LLMError as e:
+        print("[识图] 失败，转手动输入：", e, flush=True)
+        return {
+            "degraded": True,
+            "ocr_text": "",
+            "ocr_model": llm.VISION_MODEL,
+            "message": f"自动识图没成功（{e}）。可以点图片另存后手动粘贴文字，功能完全一样。",
+        }
+
+    if len(text) < 4:
+        return {
+            "degraded": True,
+            "ocr_text": text,
+            "ocr_model": llm.VISION_MODEL,
+            "message": "这张图里没认出足够的文字（可能只截到了表情或头像），请直接粘贴通知内容。",
+        }
+
+    if ocr_only:
+        # 给前端“先展示识别结果、用户确认后再解析”的两步交互用：
+        # 这一步不落库、不建通知，用户点确认才会走 /api/parse
+        return {"degraded": False, "ocr_text": text, "chars": len(text), "ocr_model": llm.VISION_MODEL}
+
+    card = _parse_and_save(text, user)
+    card["degraded"] = False
+    card["ocr_text"] = text          # 让用户看得见“机器读到了什么”，也为后面行内修正留参照
+    card["ocr_model"] = llm.VISION_MODEL
+    return card
 
 
 @app.get("/api/notices")
