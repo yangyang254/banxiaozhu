@@ -115,3 +115,40 @@ def test_模型返回脏数据时走兜底且不误清字段(monkeypatch):
     assert "规则兜底" in r["model"]
     assert r["fields"]["deadline"] is not None
     assert r["unverified"] == []
+
+
+# ---------------- 归一化的三条等价规则（12-14 补充） ----------------
+# 这三条覆盖 _dates_in 里三个不同的换算分支，而不是同一分支换个说法：
+# 中文数字、跨年修正、周几换算。
+
+
+def test_中文数字日期与阿拉伯数字等价(monkeypatch):
+    """原文写「十一月四日」，模型给「11月4日前」——指的是同一天，不该被当成编造"""
+    text = "【教务通知】请于十一月四日前把学生证复印件交到实验楼A302办公室。"
+    p = _payload(evidence={"deadline": "11月4日前"})
+    r = _run(monkeypatch, p, text=text)
+
+    assert r["fields"]["deadline"] == "2026-11-04T23:59"
+    assert r["confidence"]["deadline"] == 0.92
+
+
+def test_年底写的月份指明年(monkeypatch):
+    """12 月底的通知里写「1月5日」，指的是明年 1 月 5 日。
+    不修这一步的话，跨年的通知会被判成“出处编造”，字段直接清空。"""
+    text = "【教务通知】请于1月5日前把学生证复印件交到实验楼A302办公室。"
+    p = _payload(evidence={"deadline": "2027年1月5日前"}, deadline="2027-01-05T23:59")
+    monkeypatch.setattr(llm, "chat", lambda *a, **kw: json.dumps(p, ensure_ascii=False))
+    r = llm.parse_notice(text, "2026-12-30", "三")
+
+    assert r["fields"]["deadline"] == "2027-01-05T23:59"
+    assert r["confidence"]["deadline"] == 0.92
+
+
+def test_本周几与具体日期等价(monkeypatch):
+    """「本周五」和「10月30日」是同一天（2026-10-28 是周三）"""
+    text = "【教务通知】请于本周五前把学生证复印件交到实验楼A302办公室。"
+    p = _payload(evidence={"deadline": "10月30日前"}, deadline="2026-10-30T23:59")
+    r = _run(monkeypatch, p, text=text)
+
+    assert r["fields"]["deadline"] == "2026-10-30T23:59"
+    assert r["confidence"]["deadline"] == 0.92
