@@ -1,5 +1,37 @@
-fastapi==0.115.6
+# 运行时依赖
+# 装法：python -m pip install -r requirements.txt
+#
+# 版本口径 = 实际跑通的那套环境（2026-12-15 核对）
+#   这些数字不是从文档抄的，是在全新 venv 里按本文件装完、跑过全部用例验证过的。
+#   原来写的是 fastapi==0.115.6，但 .venv 实装 0.168.0 —— 那份数字从来没被验证过，
+#   属于"看起来严谨"。可复现指的是别人装出来和你一样，不是和文档里的数字一样。
+#
+# 为什么把传递依赖也写出来
+#   starlette 会改变 TestClient / StaticFiles 的行为，而 fastapi 对它是范围约束
+#   （>=x,<y）不是精确锁定。上游一放宽，今天能跑明天就可能变。
+#   演示项目宁可锁死，也不要"上周还好好的"。
+
+# ---------- 直接依赖 ----------
+fastapi==0.168.0
 uvicorn==0.34.0
-httpx==0.28.1
-# FastAPI 收 multipart/form-data（截图上传）必需；缺了它 /api/parse-image 启动时就报错
+httpx==0.29.0
+
+# FastAPI 收 multipart/form-data（截图上传）必需，缺了它 /api/parse-image 启动就报错
 python-multipart==0.0.20
+
+# ---------- 上面这些的传递依赖（pip 会自动装，列出来只为固定版本）----------
+starlette==1.10.0
+pydantic==2.14.4
+pydantic_core==2.50.5
+annotated-doc==0.0.7
+annotated-types==0.8.0
+anyio==4.16.0
+certifi==2026.11.20
+click==8.5.1
+colorama==0.4.6
+h11==0.16.0
+httpcore==1.0.9
+idna==3.22
+opentelemetry-api==1.46.1
+typing-inspection==0.4.5
+typing_extensions==4.16.0

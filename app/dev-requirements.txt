@@ -1,3 +1,10 @@
 # 只在开发 / 测试 / CI 时安装，部署运行时不需要
 # 装法：python -m pip install -r dev-requirements.txt
+#
+# 版本与 requirements.txt 对齐（2026-12-15 核对）。
+
 pytest==9.2.0
+
+# pytest 自己的依赖（iniconfig / pluggy / packaging / Pygments）由 pip 自动装。
+# 它们只影响测试框架本身，不进运行时，所以不在这里逐条固定 —— 与 requirements.txt
+# 里连传递依赖一起锁的做法不同，原因是那边锁的是"会产生行为差异"的包（如 starlette）。

@@ -4,6 +4,10 @@ __pycache__/
 *.pyc
 .pytest_cache/
 
+# PyInstaller 打包产物（19MB 的 exe 不该进仓库，要用就重新 build 一次）
+dist/
+build/
+
 # key 和数据库绝对不能提交
 .env
 *.db
