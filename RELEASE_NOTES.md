@@ -37,7 +37,6 @@
 ### 部署
 - `班小助-免安装版.zip`：PyInstaller 打包，双击即用（`.exe` 与 `_internal/` 同目录）
 - `启动.bat`：自动建 venv、装依赖、起 uvicorn、开浏览器
-- `Dockerfile` + `docker-compose.yml`：单容器，数据卷持久化
 - 打包适配：静态文件走 `sys._MEIPASS`，`.env` 与数据库跟着 exe 目录
 - 端口占用自动顺延（8000 → 8001 → 8002）
 

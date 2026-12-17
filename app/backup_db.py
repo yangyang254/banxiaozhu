@@ -14,12 +14,10 @@ backup_db.py —— 数据库备份脚本（beta 冲刺新增）
 
 默认行为：
     备份目录 = 数据库所在目录下的 backup/，保留最近 7 份。
-    Docker 部署时 BXZ_DB_DIR=/app/data，备份会落在 /app/data/backup/，
-    已经在数据卷里，删容器不丢。
+    用 BXZ_DB_DIR 把数据库挪到别处时，备份跟着落在那个目录下的 backup/。
 
 怎么定时：
     Windows  → 任务计划程序，每天 22:00 执行 python backup_db.py
-    Docker   → docker compose exec app python backup_db.py（或加 cron 容器）
 """
 import argparse
 import os

@@ -55,14 +55,6 @@ uvicorn main:app --reload --port 8000
 
 Windows 下也可直接双击 `app/启动.bat`（自动建 venv、装依赖、起服务、开浏览器）。
 
-### 方式 C：容器
-
-```bash
-cd app
-cp .env.example .env      # 填入 DEEPSEEK_API_KEY
-docker compose up --build
-```
-
 ## 四、架构
 
 ```
@@ -120,7 +112,6 @@ banxiaozhu/
 │  ├─ config.py             .env 读取与置信度阈值
 │  ├─ run_app.py            本地启动入口（端口占用自动顺延）
 │  ├─ static/               index.html / app.js / style.css
-│  ├─ Dockerfile / docker-compose.yml
 │  └─ 启动.bat              Windows 一键启动
 ├─ docs/                    三份设计文档（系统 / 数据库 / 原型）
 ├─ assets/                  设计图与原型截图

@@ -23,8 +23,7 @@ def _base_dir():
     return os.path.dirname(os.path.abspath(__file__))
 
 
-# 数据库文件放在上面那个目录；
-# 如果用 Docker 跑，会被环境变量 BXZ_DB_DIR 改到 /app/data（对应宿主机的挂载目录）
+# 数据库文件放在上面那个目录；可用环境变量 BXZ_DB_DIR 把它挪到别处（如数据盘）
 _DB_DIR = os.getenv("BXZ_DB_DIR") or _base_dir()
 os.makedirs(_DB_DIR, exist_ok=True)
 DB_PATH = os.path.join(_DB_DIR, "banxiaozhu.db")
