@@ -9,7 +9,8 @@ _fallback_extract 尤其值得测死：它决定“模型挂了还能不能把�
 
 关于 xfail：标了 strict=True 的用例记录的是**已知缺陷**（期望的正确行为 vs 现状）。
 它们现在不会让 CI 红，但修好之后会变成 xpass 并报错，提醒把标记摘掉——
-这样缺陷有登记、又不至于把错误行为固化成“约定”。
+这样缺陷有登记、又不至于把错误行为固化成"约定"。
+现有 3 处（地点「交到」、材料吞动词、待办不补 23:59）已在 #14 冻结日修完并摘掉标记。
 """
 import sys
 from pathlib import Path
@@ -73,11 +74,13 @@ def test_兜底优先采用正文里写明的年份():
 
 def test_兜底抽出材料且不重复():
     f = llm._fallback_extract(NOTICE)
-    # 用子串断言：兜底的正则会把前面的动词一起吞进来（见下面的 xfail），
-    # 但“有没有抽到这一项”是当前就该成立的
     assert any("学生证复印件" in m for m in f["materials"])
     assert any("照片" in m for m in f["materials"])
     assert len(f["materials"]) == len(set(f["materials"]))
+    # 「四级成绩单原件」会同时命中「成绩单」和「原件」两个后缀，
+    # 只留更长的那个，否则卡片上会出现两条互相包含的重复项
+    g = llm._fallback_extract("请交四级成绩单原件。")
+    assert g["materials"] == ["四级成绩单原件"]
 
 
 def test_兜底不提供逐字出处():
@@ -86,19 +89,27 @@ def test_兜底不提供逐字出处():
     assert set(f["evidence"].values()) == {None}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="已知缺陷：地点正则只认「在 / 于 / 地点」前缀，「交到 / 送到」抽不出来（本例如今 location 为 None）；#14 冻结日修",
-)
 def test_兜底能抽出交到后面的地点():
+    """真实通知里最常见的写法是「交到实验楼A302办公室」，而「交到」从来不在
+    「在 / 于 / 地点」这三个标志词里——这是 #11 登记、#14 修掉的缺陷"""
     f = llm._fallback_extract(NOTICE)
     assert f["location"] == "实验楼A302办公室"
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="已知缺陷：材料正则贪婪匹配，「把学生证复印件」把动词也算进材料名；#14 冻结日修",
-)
+def test_兜底抽取地点时不吃掉前面的日期():
+    """「于2027年3月9日前到图书馆一楼大厅」曾把日期一起吞进地点，
+    因为原来的字符类里收了数字。地点主体只收中文，日期就吃不进去了"""
+    f = llm._fallback_extract("请于2027年3月9日前到图书馆一楼大厅交四级成绩单原件。")
+    assert f["location"] == "图书馆一楼大厅"
+
+
 def test_兜底的材料项是干净名词():
     f = llm._fallback_extract(NOTICE)
     assert f["materials"] == ["学生证复印件", "一寸照片"]
+
+
+def test_兜底剥掉材料名前面的动词():
+    """「把学生证复印件」曾把「把」也算进材料名，卡片上第一项显示成「把」"""
+    f = llm._fallback_extract("请携带身份证复印件、两张一寸照片到实验楼A302。")
+    assert f["materials"] == ["身份证复印件", "一寸照片"]
+    assert all(not m.startswith(("把", "将", "交", "带")) for m in f["materials"])

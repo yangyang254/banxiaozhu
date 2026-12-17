@@ -367,34 +367,134 @@ def _loads_json(raw: str):
         return None
 
 
-def _fallback_extract(text: str) -> dict:
+# ---------------- 兜底用的正则（放在函数外面，编译一次，也让规则一眼能看全）----------------
+
+# 地点：先找"地点标志词"，再往后收一个"带地点尾字"的短语。
+# 只认「在 / 于 / 地点」是不够的——真实通知里最常见的写法是「交到实验楼A302办公室」，
+# 「交到」从来不在那三个字里，于是地点整条抽不出来（#11 登记的缺陷）。
+_LOC_CUE = r"(?:地点|地点是|(?:交|送|放|递|发|报|提交)(?:到|至|回)?|到|在|于)"
+_LOC_RE = re.compile(
+    _LOC_CUE
+    + r"\s*(?:[:：]|在|于|是)?\s*"      # 「地点在行政楼301」这种写法
+    # 主体收中文，不收数字：否则「于2027年3月9日前到图书馆」会把日期一起吞进地点。
+    # 下限是 0 而不是 2：「在操场集合」里的「操场」本身就是地点尾字，前面没有修饰
+    + r"([\u4e00-\u9fa5]{0,12}(?:楼|馆|厅|室|中心|操场|食堂|礼堂|校区|广场)"
+    + r"[0-9A-Za-z]*"                    # 门牌号：A302
+    + r"(?:办公室|会议室|教室|大厅|门口)?)"   # 可选的房间后缀
+)
+
+# 材料：以「复印件 / 原件 / …」结尾的短语。
+# 旧写法用贪婪的 {2,10} 从前往后吃，结果「把学生证复印件」连动词一起算进材料名，
+# 材料清单第一项显示成「把」——台上投影出来就是"这程序怎么把动词当材料"。
+# 现在改成从后缀往前回退：带着动词和地点一起往后吃的路被堵死了。
+_MAT_SUFFIX_RE = re.compile(
+    r"复印件|原件|照片|证明|申请书|成绩单|报名表|登记表|申请表|审批表"
+    r"|档案|学生证|身份证|团员证|户口本"
+)
+
+# 回退时遇到这些字就停：动词 / 助词 / 介词。它们粘在名词前面，带走只会让材料名变成半截话。
+# 注意别把「份」「位」这类字放进来 —— 它们是名词的一部分（身**份**证、单**位**证明），
+# 当分隔符会把材料名截断成「证复印件」。真正要挡的是"两张"的「张」这种。
+_MAT_STOP = set("把将交送带需请各并于从前向对至到在给的和与及也就都要上下来去往每如若另须必张两几好领取")
+
+# 再保险一层：如果停字表漏了某个动词，至少把开头那一个字剥掉
+_MAT_VERBS = (
+    "携带", "带上", "带好", "提交", "上交", "交到", "送到", "准备", "备好", "复印", "打印",
+    "把", "将", "带", "交", "送", "需", "要", "请", "各", "并", "和", "与", "及", "的",
+)
+
+
+def _clean_material(name: str) -> str:
+    """剥掉材料名前面粘上的动词（「把学生证复印件」→「学生证复印件」）
+
+    只剥一层、且剥完至少还剩 2 个字：宁可留个带动词的脏名字，也不能把
+    「复印件」剥成「件」——兜底结果本来就会标成待确认，脏但可读好过残缺。
+    """
+    for v in _MAT_VERBS:
+        if name.startswith(v) and len(name) - len(v) >= 2:
+            return name[len(v):]
+    return name
+
+
+def _materials_in(text: str) -> list:
+    """从原文里收回材料清单：先定位后缀，再往前收最多 6 个汉字"""
+    out = []
+    for m in _MAT_SUFFIX_RE.finditer(text):
+        start = m.start()
+        while start > 0 and m.start() - start < 6:
+            ch = text[start - 1]
+            if ch in _MAT_STOP or not ("\u4e00" <= ch <= "\u9fa5"):
+                break            # 撞到动词/标点/数字就停，不再往前吃
+            start -= 1
+        name = _clean_material(text[start:m.start()] + m.group(0))
+        if name and name not in out:
+            out.append(name)
+    # 「四级成绩单原件」会同时命中「成绩单」和「原件」两个后缀，生成两条互相包含的结果，
+    # 只留更长的那条（短的已经在长的里面，展示出来像重复项）
+    out = [n for n in out if not any(n != o and n in o for o in out)]
+    return out[:6]
+
+
+def _fallback_extract(text: str, ref: date | None = None) -> dict:
     """接口挂了/返回脏数据时的兜底：纯正则，保证功能不中断（准确率不如模型，但不会白屏）
 
     这段代码的价值在于：演示当天网断了，你还能把流程走完。
+    所以它的目标不是"抽得准"，而是"抽得出、且抽错也看得出来"——置信度一律 0.4，
+    低于阈值，界面上都会标成待确认。
+
+    ref：把哪天算作"今天"。默认取真实今天；评测集用它把"本周五"这类写法钉死，
+    否则同一份评测集隔一天跑出不同结果。
     """
+    ref = ref or datetime.now().date()
     deadline = None
     m = re.search(r"(\d{1,2})\s*[月月]\s*(\d{1,2})\s*[日号]", text)
     if m:
-        y = re.search(r"(20\d{2})", text)
-        year = y.group(1) if y else "2026"
-        deadline = f"{year}-{int(m.group(1)):02d}-{int(m.group(2)):02d}T23:59"
-    hm = re.search(r"(\d{1,2})\s*[:：]\s*(\d{2})", text)
-    if hm and deadline:
-        deadline = deadline[:10] + f"T{int(hm.group(1)):02d}:{hm.group(2)}"
+        mi, di = int(m.group(1)), int(m.group(2))
+        if 1 <= mi <= 12 and 1 <= di <= 31:
+            y = re.search(r"(20\d{2})", text)
+            if y:
+                year = y.group(1)
+            else:
+                # 年份不自己推算，交给 _dates_in —— 和出处校验用的是同一套规则。
+                # 「1月5日」写在 12 月的通知里指的是明年，这条判断只能有一份实现；
+                # 以前兜底硬编码 2026，过一年所有兜底结果都变成"去年的日期"。
+                cands = [d for d in sorted(_dates_in(text, ref)) if d.endswith(f"-{mi:02d}-{di:02d}")]
+                year = cands[0][:4] if cands else str(ref.year)
+            deadline = f"{year}-{mi:02d}-{di:02d}T23:59"
+            # 时刻只在"日期之后、同一个分句之内"找。全文找的话，
+            # 「11月20日起，每天7:00-8:00晨跑」会把 07:00 当成截止时刻。
+            tail = re.split(r"[，,。；;！!？?\n]", text[m.end():])[0]
+            hm = re.search(r"(\d{1,2})\s*[:：]\s*(\d{2})", tail)
+            if hm:
+                deadline = deadline[:10] + f"T{int(hm.group(1)):02d}:{hm.group(2)}"
+    else:
+        # 没有「X月X日」也可能是「本周五」「明天」，同样交给 _dates_in
+        found = sorted(_dates_in(text, ref))
+        if found:
+            deadline = found[0] + "T23:59"
+            # 「本周五17:00集合」这种，时刻挂在那个词后面
+            tok = re.search(
+                r"(?:今天|明天|后天|大后天|(?:下下|下|本|这)?\s*(?:周|星期|礼拜)\s*[一二三四五六日天])", text
+            )
+            if tok:
+                tail = re.split(r"[，,。；;！!？?\n]", text[tok.end():])[0]
+                hm = re.search(r"(\d{1,2})\s*[:：]\s*(\d{2})", tail)
+                if hm:
+                    deadline = deadline[:10] + f"T{int(hm.group(1)):02d}:{hm.group(2)}"
 
     loc = None
-    ml = re.search(r"(?:地点|地点是|在|于)\s*[:：]?\s*([\u4e00-\u9fa5A-Za-z0-9]{2,15}(?:楼|室|厅|馆|中心|办公室)[0-9A-Za-z]*)", text)
+    ml = _LOC_RE.search(text)
     if ml:
         loc = ml.group(1)
 
-    materials = re.findall(r"[\u4e00-\u9fa5]{2,10}(?:复印件|原件|照片|证明|申请书|成绩单)", text)
+    materials = _materials_in(text)
 
     first = re.split(r"[。！\n]", text.strip())[0]
     return {
         "title": (first[:14] or "未命名通知"),
         "deadline": deadline,
         "location": loc,
-        "materials": list(dict.fromkeys(materials))[:6],
+        "materials": materials[:6],
         "action": first[:60],
         "confidence": {"title": 0.5, "deadline": 0.4 if deadline else 0, "location": 0.4 if loc else 0,
                        "materials": 0.4 if materials else 0, "action": 0.4},

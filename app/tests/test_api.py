@@ -177,12 +177,35 @@ def test_纠错没改任何值时不算一次纠错(client):
     assert r.json()["changed"] == []
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="已知缺陷：/api/tasks 的 _clean_due 不把纯日期补成 23:59，只写日期会在当天 00:00 提醒（前端 normalizeDue 兜住了，直连接口才暴露）；#14 修",
-)
 def test_建待办只给日期时按当天最后一分钟算(client):
+    """只写日期就存成 00:00 的话，提醒会在截止那天的零点弹出，
+    而用户的意思是"这天结束前"。#11 登记的缺陷，前端 normalizeDue 一直兜着，
+    但这个约定不能只靠前端的自觉"""
     h = _token(client, "李小明")
     client.post("/api/tasks", json={"title": "交材料", "due_at": "2026-11-09"}, headers=h)
     tasks = client.get("/api/tasks", headers=h).json()
     assert tasks[0]["due_at"] == "2026-11-09T23:59"
+
+
+def test_卡片和待办对同一个日期的归一化一致(client):
+    """同一个「2026-11-09」在纠错接口和待办接口必须落成同一个时刻。
+
+    以前两处各写了一套归一化：卡片补 23:59、待办补 00:00。
+    同一条通知在卡片和待办里显示不同的截止时间，演示时几乎不可能发现。
+    """
+    h = _token(client, "李小明")
+    nid = _parse(client, h)["notice_id"]
+    client.put(f"/api/notices/{nid}/fields", json={"fields": {"deadline": "2026-11-09"}}, headers=h)
+    card_due = next(n for n in client.get("/api/notices", headers=h).json() if n["id"] == nid)["deadline"]
+    client.post("/api/tasks", json={"title": "交材料", "due_at": "2026-11-09"}, headers=h)
+    task_due = client.get("/api/tasks", headers=h).json()[0]["due_at"]
+    assert card_due == task_due == "2026-11-09T23:59"
+
+
+def test_日期形状对但日子不存在时给中文报错(client):
+    """2026-13-40 能过正则、过不了 strptime，透出来是英文的 "does not match format"，
+    用户看不懂；必须换成一句人话"""
+    h = _token(client, "李小明")
+    r = client.post("/api/tasks", json={"title": "交材料", "due_at": "2026-13-40"}, headers=h)
+    assert r.status_code == 400
+    assert "格式" in r.json()["detail"]

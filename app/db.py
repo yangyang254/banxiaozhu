@@ -372,7 +372,12 @@ def _norm_field(field, value):
     if field == "deadline":
         # 只写了日期（2026-11-09）按当天 23:59 算，和解析提示词里的默认保持一致
         if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
-            dt = datetime.strptime(s, "%Y-%m-%d").replace(hour=23, minute=59)
+            try:
+                dt = datetime.strptime(s, "%Y-%m-%d").replace(hour=23, minute=59)
+            except ValueError:
+                # 形状对但日期不存在（2026-13-40 / 2026-02-30）。strptime 自己抛的是英文，
+                # 直接透给前端会变成一句用户看不懂的报错
+                raise ValueError("截止时间格式不对，写成 2026-11-09T20:30 或 11月9日20:30")
         else:
             try:
                 dt = datetime.fromisoformat(s)
@@ -380,6 +385,16 @@ def _norm_field(field, value):
                 raise ValueError("截止时间格式不对，写成 2026-11-09T20:30 或 11月9日20:30")
         return dt.replace(second=0, microsecond=0).isoformat(timespec="minutes")
     return s
+
+
+def norm_deadline(value):
+    """对外暴露的截止时间归一化：空 → None（不设截止，也就不提醒）
+
+    为什么单独开一个函数而不是让调用方自己写：
+    这条规则（只写日期按当天 23:59）以前在接口层又抄过一份，抄漏了一步，
+    于是"卡片里的截止时间是 23:59、待办里的是 00:00"。同一个规则只能有一份实现。
+    """
+    return _norm_field("deadline", value)
 
 
 def update_notice_fields(nid, changes, uid=None):
@@ -534,6 +549,10 @@ def scan_reminders():
                 due = datetime.fromisoformat(t["due_at"])
             except ValueError:
                 continue  # 时间格式不对就跳过，不让整个扫描挂掉
+            if now >= due:
+                # 已经过期的待办不再补录提醒。否则离线几天再打开，三档会同时炸出来，
+                # 屏幕上连滚三条"还有 10 分钟截止"，而那条其实早就过期了
+                continue
             for minutes, label in REMIND_LEVELS:
                 trigger_at = due - timedelta(minutes=minutes)
                 if now < trigger_at:

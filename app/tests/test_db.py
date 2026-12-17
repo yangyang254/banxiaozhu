@@ -47,6 +47,14 @@ def test_扫描提醒只生成一次(fresh):
     assert {r["level"] for r in rows} == {"提前1天", "提前2小时", "提前10分钟"}
 
 
+def test_过期的待办不再补录提醒(fresh):
+    """离线几天再打开时，三档会同时炸出来——屏幕上连滚三条「还有 10 分钟截止」，
+    而那条其实早就过期了。过期任务一条提醒都不该补"""
+    uid = fresh.get_or_create_user("测试同学")["id"]
+    fresh.create_task(uid, None, "早就过期的任务", _due_in(-120))
+    assert fresh.scan_reminders() == 0
+
+
 def test_改时间后旧提醒被清空并能重新提醒(fresh):
     """改了截止时间却不删旧提醒，是这个功能最容易出的错：
     旧提醒一直亮着（内容还是老时间），新时间到点却不会再生成第二条。"""

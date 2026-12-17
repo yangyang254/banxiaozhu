@@ -112,15 +112,17 @@ class NoticeFixIn(BaseModel):
 
 
 def _clean_due(value):
-    """校验 '2026-11-08T18:00' 这种时间；空字符串表示不设截止时间（就不提醒了）"""
-    raw = (value or "").strip()
-    if not raw:
-        return None
+    """校验并归一化截止时间；空字符串表示不设截止时间（就不提醒了）
+
+    真正的规则在 db.norm_deadline（只写日期按当天 23:59、统一成 yyyy-mm-ddThh:mm）。
+    这里只做一件事：把它的 ValueError 翻成 400。
+    以前这里自己抄了一份"只校验不改写"，于是卡片存 23:59、待办存 00:00，
+    同一条通知在两个界面显示不同的截止时刻——这种错演示时一眼看不出来。
+    """
     try:
-        datetime.fromisoformat(raw)
-    except ValueError:
-        raise HTTPException(400, "截止时间格式不对，应该是 2026-11-08T18:00 这样")
-    return raw
+        return db.norm_deadline(value)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 # ============================ 鉴权 ============================
